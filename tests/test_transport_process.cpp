@@ -383,3 +383,16 @@ PATHOBS_TEST(transport, a_separate_process_that_sends_garbage_is_refused) {
   static_cast<void>(exit_code);
   CHECK(refused.load(std::memory_order_acquire));
 }
+
+PATHOBS_TEST(transport, a_second_server_cannot_take_a_listening_port) {
+  transport::ServerOptions options;
+  options.limits = default_limits();
+  options.port = 0;
+  auto first = transport::TransportServer::start(options);
+  REQUIRE(first.has_value());
+  transport::ServerOptions taken = options;
+  taken.port = first.value().port();
+  auto second = transport::TransportServer::start(taken);
+  // Two observatories must never share one listening port: the second bind fails.
+  CHECK(!second.has_value());
+}

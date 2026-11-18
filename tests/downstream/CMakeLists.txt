@@ -15,8 +15,9 @@ find_package(PathObservatory 1.0 REQUIRED CONFIG)
 # it links against, when the package was built with one.
 if(PATHOBS_ASAN)
   if(MSVC)
-    add_compile_options(/fsanitize=address)
-    add_link_options(/fsanitize=address)
+    # Debug information as in the package: without it MSVC warns C5072.
+    add_compile_options(/fsanitize=address /Zi)
+    add_link_options(/fsanitize=address /INCREMENTAL:NO /DEBUG)
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined -fno-omit-frame-pointer)

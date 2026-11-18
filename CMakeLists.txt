@@ -73,7 +73,10 @@ endif()
 
 if(PATHOBS_ENABLE_ASAN)
   if(MSVC)
-    target_compile_options(pathobs_project_options INTERFACE /fsanitize=address)
+    # Debug information is required: without it MSVC warns C5072 for every
+    # source, which PATHOBS_WARNINGS_AS_ERRORS turns into an error.
+    target_compile_options(pathobs_project_options INTERFACE /fsanitize=address /Zi)
+    target_link_options(pathobs_project_options INTERFACE /INCREMENTAL:NO /DEBUG)
     add_compile_definitions(PATHOBS_ASAN_ENABLED=1)
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(pathobs_project_options INTERFACE
