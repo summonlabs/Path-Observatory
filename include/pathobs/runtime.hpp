@@ -174,11 +174,17 @@ class PATHOBS_API ObservatoryRuntime {
   explicit ObservatoryRuntime(RuntimeConfig config, std::unique_ptr<Clock> clock);
 
   Status open_store();
+  Status require_store() const;
+  Status persist(RecordType type, const std::string& payload);
   Status persist_evidence(const ObservedPathEvidence& evidence);
   Status persist_comparison(const ComparisonResult& result);
   Status restore_from_store();
+  void restore_evidence(ObservedPathEvidence evidence);
   Result<SubjectKey> resolve_subject(const ObservedPathEvidence& evidence) const;
-  Result<ComparisonResult> compare_bucket(const SubjectKey& key, bool record);
+  void place_evidence();
+  const SubjectKey* find_subject(PathGroupId group) const;
+  Result<ComparisonResult> compare_bucket(const SubjectKey& key, MaybeId<PathId> path,
+                                          bool record);
   ComparisonContext make_context() const;
 
   RuntimeConfig config_;
@@ -191,7 +197,9 @@ class PATHOBS_API ObservatoryRuntime {
   std::optional<TopologyIndex> topology_index_{};
   std::optional<RouteGeneration> routes_{};
   std::map<SubjectKey, std::vector<ObservedPathEvidence>> evidence_{};
-  std::map<SourceId, bool> source_has_gap_{};
+  /// Restored evidence that has no bucket until a plan is published, because
+  /// it names no route generation or only the plan can tell its group.
+  std::vector<ObservedPathEvidence> unplaced_{};
 
   HistoryStore history_;
   FindingRegistry findings_;

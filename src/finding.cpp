@@ -8,12 +8,34 @@
 namespace pathobs {
 namespace {
 
-/// Keep whichever record has seen the finding more recently.
+/// Keep whichever record has seen the finding more recently. Records come back
+/// in the order they were written, so of two that are equally recent the later
+/// one holds the last lifecycle state.
 bool finder_keeps_newest(const Finding& existing, const Finding& candidate) {
   if (candidate.last_seen != existing.last_seen) {
     return candidate.last_seen > existing.last_seen;
   }
-  return candidate.occurrences > existing.occurrences;
+  return candidate.occurrences >= existing.occurrences;
+}
+
+/// Evict the least recently seen resolved finding. Returns false when none is
+/// resolved: the registry is genuinely full and the caller must be told.
+bool evict_one_resolved(std::map<FindingId, Finding>& findings) {
+  auto victim = findings.end();
+  for (auto it = findings.begin(); it != findings.end(); ++it) {
+    if (it->second.status != FindingStatus::Resolved) {
+      continue;
+    }
+    if (victim == findings.end() || it->second.last_seen < victim->second.last_seen ||
+        (it->second.last_seen == victim->second.last_seen && it->first < victim->first)) {
+      victim = it;
+    }
+  }
+  if (victim == findings.end()) {
+    return false;
+  }
+  findings.erase(victim);
+  return true;
 }
 
 } // namespace
@@ -87,6 +109,7 @@ Result<FindingId> FindingRegistry::record(const ComparisonResult& result, TimePo
       candidate.evidence.push_back(judgement.id);
     }
   }
+  std::sort(candidate.evidence.begin(), candidate.evidence.end());
   if (candidate.evidence.size() > limits_.max_finding_evidence) {
     candidate.evidence.resize(limits_.max_finding_evidence);
   }
@@ -111,23 +134,10 @@ Result<FindingId> FindingRegistry::record(const ComparisonResult& result, TimePo
   }
 
   if (findings_.size() >= limits_.max_findings) {
-    // Evict the least recently seen resolved finding; if none is resolved the
-    // registry is genuinely full and the caller must be told.
-    auto victim = findings_.end();
-    for (auto it = findings_.begin(); it != findings_.end(); ++it) {
-      if (it->second.status != FindingStatus::Resolved) {
-        continue;
-      }
-      if (victim == findings_.end() || it->second.last_seen < victim->second.last_seen ||
-          (it->second.last_seen == victim->second.last_seen && it->first < victim->first)) {
-        victim = it;
-      }
-    }
-    if (victim == findings_.end()) {
+    if (!evict_one_resolved(findings_)) {
       return Error{ErrorCode::CapacityExceeded,
                    "finding registry is full and holds no resolved finding to evict"};
     }
-    findings_.erase(victim);
     ++evicted_;
   }
 
@@ -176,7 +186,8 @@ Result<std::size_t> FindingRegistry::resolve_from_match(const ComparisonResult& 
   std::size_t resolved = 0;
   for (auto& entry : findings_) {
     Finding& finding = entry.second;
-    if (!finding.is_open()) {
+    if (!finding.is_open() || finding.last_comparison == result.id) {
+      // What this very comparison has recorded is not settled by it.
       continue;
     }
     const bool same_subject =
@@ -192,6 +203,7 @@ Result<std::size_t> FindingRegistry::resolve_from_match(const ComparisonResult& 
     }
     finding.status = FindingStatus::Resolved;
     finding.last_seen = now;
+    finding.last_comparison = result.id;
     ++resolved;
   }
   return resolved;
@@ -211,7 +223,11 @@ Status FindingRegistry::restore(const Finding& finding) {
     return ok();
   }
   if (findings_.size() >= limits_.max_findings) {
-    return Error{ErrorCode::CapacityExceeded, "finding registry is full"};
+    // The store still holds the findings the registry had evicted.
+    if (!evict_one_resolved(findings_)) {
+      return Error{ErrorCode::CapacityExceeded, "finding registry is full"};
+    }
+    ++evicted_;
   }
   findings_.emplace(finding.id, finding);
   return ok();

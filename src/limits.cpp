@@ -83,6 +83,7 @@ Result<void> Limits::validate() const {
              "max_connections_per_accept"),
       within(max_history_records, ceiling.max_history_records, "max_history_records"),
       within(max_history_per_group, ceiling.max_history_per_group, "max_history_per_group"),
+      within(history_window_nanos, ceiling.history_window_nanos, "history_window_nanos"),
       within(max_findings, ceiling.max_findings, "max_findings"),
       within(max_finding_evidence, ceiling.max_finding_evidence, "max_finding_evidence"),
       within(max_export_records, ceiling.max_export_records, "max_export_records"),

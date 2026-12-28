@@ -73,6 +73,16 @@ Result<void> FreshnessPolicy::validate() const {
 
 namespace {
 
+/// How far later lies behind earlier. A distance the type cannot hold stays at
+/// its end instead of wrapping to the other side.
+std::int64_t nanos_between(TimePoint later, TimePoint earlier) {
+  const Result<Duration> exact = difference(later, earlier);
+  if (exact.has_value()) {
+    return std::max<std::int64_t>(exact.value().count(), INT64_MIN + 1);
+  }
+  return later > earlier ? INT64_MAX : INT64_MIN + 1;
+}
+
 /// Classify an age against a freshness horizon and an expiry horizon.
 Freshness classify_age(Duration age, Duration max_age, Duration expiry) {
   if (age <= max_age) {
@@ -101,7 +111,7 @@ FreshnessAssessment assess_evidence(const ObservedPathEvidence& evidence, TimePo
     return assessment;
   }
 
-  const std::int64_t age_nanos = now.unix_nanos() - evidence.received_at.unix_nanos();
+  const std::int64_t age_nanos = nanos_between(now, evidence.received_at);
   assessment.age_known = true;
   assessment.age = Duration{age_nanos};
 
@@ -135,8 +145,7 @@ FreshnessAssessment assess_evidence(const ObservedPathEvidence& evidence, TimePo
   }
 
   if (evidence.observed_at.is_set()) {
-    const std::int64_t skew_nanos =
-        evidence.observed_at.unix_nanos() - evidence.received_at.unix_nanos();
+    const std::int64_t skew_nanos = nanos_between(evidence.observed_at, evidence.received_at);
     assessment.skew = Duration{skew_nanos};
     if (skew_nanos > policy.clock_skew_tolerance.count()) {
       assessment.skew_detected = true;
@@ -170,7 +179,7 @@ FreshnessAssessment assess_generation(TimePoint created, TimePoint received, Tim
     assessment.reason = "generation carries no timestamp";
     return assessment;
   }
-  const std::int64_t age_nanos = now.unix_nanos() - anchor.unix_nanos();
+  const std::int64_t age_nanos = nanos_between(now, anchor);
   assessment.age_known = true;
   assessment.age = Duration{age_nanos};
   if (age_nanos < 0) {

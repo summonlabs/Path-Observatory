@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace pathobs {
 namespace {
@@ -16,6 +17,7 @@ namespace {
 /// not of what the observatory later resolved.
 struct Working {
   ObservedPathEvidence evidence;
+  EvidenceId identity;
   std::vector<ObservedHop> hops;
   Freshness freshness{Freshness::Unknown};
   std::string freshness_reason;
@@ -32,22 +34,36 @@ struct Working {
 };
 
 bool traces_compatible(const std::vector<ObservedHop>& a, const std::vector<ObservedHop>& b) {
-  const std::size_t common = std::min(a.size(), b.size());
-  for (std::size_t i = 0; i < common; ++i) {
-    if (a[i].device != b[i].device) {
+  // Hops are the same position when their indices say so. A trace with a gap
+  // holds fewer entries, so its entries do not line up with their positions.
+  std::size_t left = 0;
+  std::size_t right = 0;
+  while (left < a.size() && right < b.size()) {
+    const ObservedHop& x = a[left];
+    const ObservedHop& y = b[right];
+    if (x.index != y.index) {
+      if (x.index < y.index) {
+        ++left;
+      } else {
+        ++right;
+      }
+      continue;
+    }
+    if (x.device != y.device) {
       return false;
     }
-    if (a[i].ingress.valid() && b[i].ingress.valid() && a[i].ingress != b[i].ingress) {
+    if (x.ingress.valid() && y.ingress.valid() && x.ingress != y.ingress) {
       return false;
     }
-    if (a[i].egress.valid() && b[i].egress.valid() && a[i].egress != b[i].egress) {
+    if (x.egress.valid() && y.egress.valid() && x.egress != y.egress) {
       return false;
     }
-    if (a[i].link.valid() && b[i].link.valid() &&
-        a[i].link_provenance != HopLinkProvenance::Absent &&
-        b[i].link_provenance != HopLinkProvenance::Absent && a[i].link != b[i].link) {
+    if (x.link.valid() && y.link.valid() && x.link_provenance != HopLinkProvenance::Absent &&
+        y.link_provenance != HopLinkProvenance::Absent && x.link != y.link) {
       return false;
     }
+    ++left;
+    ++right;
   }
   return true;
 }
@@ -96,7 +112,8 @@ void add_class(std::vector<DivergenceClass>& classes, DivergenceClass value) {
 /// True when both device multisets are equal but the device sequence differs.
 bool same_devices_different_order(const std::vector<ExpectedHop>& expected,
                                   const std::vector<ObservedHop>& observed) {
-  if (expected.size() != observed.size() || expected.empty()) {
+  if (expected.size() != observed.size() || expected.empty() ||
+      !hop_indices_are_contiguous(observed)) {
     return false;
   }
   std::vector<DeviceId> left;
@@ -256,34 +273,54 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   // plan does not contain that identity, the answer is "no expected state":
   // silently substituting the subject an evidence record happens to mention
   // would compare something the caller never asked about.
+  const auto group_named_by = [routes](const ObservedPathEvidence& evidence) -> const PathGroup* {
+    if (evidence.group.present()) {
+      return routes->find_group(evidence.group.value());
+    }
+    if (evidence.path.present()) {
+      const ExpectedPath* path = routes->find_path(evidence.path.value());
+      return path == nullptr ? nullptr : routes->find_group(path->group);
+    }
+    if (evidence.origin.present() && evidence.destination.present()) {
+      bool ambiguous = false;
+      const PathGroup* found = routes->find_group_by_endpoints(
+          evidence.origin.value(), evidence.destination.value(), &ambiguous);
+      return ambiguous ? nullptr : found;
+    }
+    return nullptr;
+  };
   const PathGroup* group = nullptr;
   bool subject_explicit = false;
   if (request.group.present()) {
     subject_explicit = true;
     group = routes->find_group(request.group.value());
-  } else if (request.path.present()) {
-    subject_explicit = true;
+  }
+  if (request.path.present()) {
     const ExpectedPath* path = routes->find_path(request.path.value());
-    if (path != nullptr) {
-      group = routes->find_group(path->group);
-    }
+    const PathGroup* owner = path == nullptr ? nullptr : routes->find_group(path->group);
+    group = subject_explicit && owner != group ? nullptr : owner;
+    subject_explicit = true;
   }
   if (group == nullptr && !subject_explicit) {
+    // The smallest group named by evidence about the current plan. Evidence the
+    // plan has fenced decides only when there is no other, and the order the
+    // caller used never does.
+    bool chosen_is_current = false;
     for (const auto& evidence : request.evidence) {
-      if (evidence.group.present()) {
-        group = routes->find_group(evidence.group.value());
-      } else if (evidence.path.present()) {
-        const ExpectedPath* path = routes->find_path(evidence.path.value());
-        if (path != nullptr) {
-          group = routes->find_group(path->group);
-        }
-      } else if (evidence.origin.present() && evidence.destination.present()) {
-        bool ambiguous = false;
-        group = routes->find_group_by_endpoints(evidence.origin.value(),
-                                                evidence.destination.value(), &ambiguous);
+      const PathGroup* named = group_named_by(evidence);
+      if (named == nullptr) {
+        continue;
       }
-      if (group != nullptr) {
-        break;
+      const bool current =
+          evidence.epoch == context.authority.epoch &&
+          evidence.claimed_incarnation == context.authority.incarnation &&
+          evidence.revision == context.authority.route_revision &&
+          (!evidence.route_generation.present() ||
+           evidence.route_generation.value() == request.generation);
+      if (group == nullptr || (current && !chosen_is_current) ||
+          (current == chosen_is_current && named->id < group->id)) {
+        group = named;
+        chosen_is_current = current;
       }
     }
   }
@@ -308,20 +345,61 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   // evidence is excluded from the classification entirely, which is how a
   // replayed or stale record is prevented from validating current behaviour.
   // ---------------------------------------------------------------------
-  std::vector<Working> working;
-  working.reserve(request.evidence.size());
+  // Exact duplicates are one record. Counting them twice would let a source
+  // manufacture agreement by repetition. A record is the same record when its
+  // content is, whatever identity it states, and its first receipt is the one
+  // that counts: delivering it again does not make it younger.
+  struct Delivery {
+    const ObservedPathEvidence* evidence;
+    EvidenceId identity;
+    bool valid;
+    std::string problem;
+  };
+  std::vector<Delivery> deliveries;
+  deliveries.reserve(request.evidence.size());
   for (const auto& evidence : request.evidence) {
+    const Status shape = evidence.validate(limits_);
+    deliveries.push_back(Delivery{&evidence, compute_evidence_id(evidence), shape.has_value(),
+                                  shape.has_value() ? std::string{} : shape.error().message});
+  }
+  std::sort(deliveries.begin(), deliveries.end(), [](const Delivery& a, const Delivery& b) {
+    if (a.identity != b.identity) {
+      return a.identity < b.identity;
+    }
+    if (a.valid != b.valid) {
+      return a.valid;
+    }
+    if (a.evidence->received_at.is_set() != b.evidence->received_at.is_set()) {
+      return a.evidence->received_at.is_set();
+    }
+    if (a.evidence->received_at != b.evidence->received_at) {
+      return a.evidence->received_at < b.evidence->received_at;
+    }
+    return a.evidence->id < b.evidence->id;
+  });
+  deliveries.erase(std::unique(deliveries.begin(), deliveries.end(),
+                               [](const Delivery& a, const Delivery& b) {
+                                 return a.identity == b.identity;
+                               }),
+                   deliveries.end());
+  result.duplicate_evidence = request.evidence.size() - deliveries.size();
+
+  std::vector<Working> working;
+  working.reserve(deliveries.size());
+  for (const auto& delivery : deliveries) {
+    const ObservedPathEvidence& evidence = *delivery.evidence;
     Working item;
     item.evidence = evidence;
+    item.identity = delivery.identity;
 
-    const Status shape = evidence.validate(limits_);
-    if (!shape.has_value()) {
+    if (!delivery.valid) {
       item.rejection = DivergenceClass::EvidenceUnknown;
-      item.reason = "evidence record failed validation: " + shape.error().message;
+      item.reason = "evidence record failed validation: " + delivery.problem;
       add_class(item.classes, DivergenceClass::EvidenceUnknown);
       working.push_back(std::move(item));
       continue;
     }
+    item.evidence.id = delivery.identity;
 
     FreshnessPolicy effective = policy_.freshness;
     if (context.sources != nullptr) {
@@ -346,6 +424,20 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
         item.rejection = DivergenceClass::AuthorityInsufficient;
         item.reason = "evidence claims more authority than its source is registered with";
         add_class(item.classes, DivergenceClass::AuthorityInsufficient);
+        working.push_back(std::move(item));
+        continue;
+      }
+      if (!source.capabilities.observed_evidence) {
+        item.rejection = DivergenceClass::AuthorityInsufficient;
+        item.reason = "evidence was produced by a source that is not registered to observe";
+        add_class(item.classes, DivergenceClass::AuthorityInsufficient);
+        working.push_back(std::move(item));
+        continue;
+      }
+      if (evidence.surface != source.surface) {
+        item.rejection = DivergenceClass::EvidenceUnknown;
+        item.reason = "evidence proof surface does not match the registered source";
+        add_class(item.classes, DivergenceClass::EvidenceUnknown);
         working.push_back(std::move(item));
         continue;
       }
@@ -392,12 +484,27 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
       continue;
     }
 
+    // Evidence about another part of the plan says nothing about this subject.
+    const PathGroup* named = group_named_by(evidence);
+    const ExpectedPath* named_path =
+        evidence.path.present() ? routes->find_path(evidence.path.value()) : nullptr;
+    if ((named != nullptr && named != group) ||
+        (named_path != nullptr && named_path->group != group->id)) {
+      item.rejection = DivergenceClass::EvidenceUnknown;
+      item.reason = "evidence names another subject of the plan";
+      add_class(item.classes, DivergenceClass::EvidenceUnknown);
+      working.push_back(std::move(item));
+      continue;
+    }
+
     item.accepted = true;
     item.hops = evidence.hops;
 
     // Link correlation. Only records that state no link are correlated, and the
-    // correlation never rewrites the evidence identity.
-    if (context.topology_index != nullptr && context.topology_index->valid()) {
+    // correlation never rewrites the evidence identity. Only the topology the
+    // plan was made for can say which link a port belongs to.
+    if (topology_matches && context.topology_index != nullptr &&
+        context.topology_index->valid()) {
       for (auto& hop : item.hops) {
         if (hop.link.valid() || !hop.device.valid() || !hop.egress.valid()) {
           continue;
@@ -435,25 +542,11 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
     if (!(a.evidence.sequence == b.evidence.sequence)) {
       return a.evidence.sequence > b.evidence.sequence;
     }
-    return a.evidence.id < b.evidence.id;
-  });
-
-  // Exact duplicates are one record. Counting them twice would let a source
-  // manufacture agreement by repetition.
-  {
-    std::vector<Working> unique;
-    unique.reserve(working.size());
-    for (auto& item : working) {
-      const bool duplicate =
-          !unique.empty() && unique.back().evidence.id == item.evidence.id;
-      if (duplicate) {
-        ++result.duplicate_evidence;
-        continue;
-      }
-      unique.push_back(std::move(item));
+    if (a.evidence.id != b.evidence.id) {
+      return a.evidence.id < b.evidence.id;
     }
-    working = std::move(unique);
-  }
+    return a.identity < b.identity;
+  });
 
   std::vector<const Working*> accepted;
   for (const auto& item : working) {
@@ -534,7 +627,6 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   // ---------------------------------------------------------------------
   // Match the traces against the members of the group.
   // ---------------------------------------------------------------------
-  const Working& representative = *accepted.front();
   std::vector<const ExpectedPath*> members;
   members.reserve(group->members.size());
   for (const auto member : group->members) {
@@ -544,7 +636,6 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
     }
   }
 
-  bool any_matches_member = false;
   for (auto& item : working) {
     if (!item.accepted) {
       continue;
@@ -552,13 +643,18 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
     for (const ExpectedPath* member : members) {
       const TraceComparison comparison = compare_trace(*member, item.hops);
       if (comparison.match == TraceMatch::Exact) {
+        if (!item.trace_is_exact) {
+          // A trace that covers one member completely followed that member, not
+          // a longer one it is also the beginning of.
+          item.matched_members.clear();
+        }
         item.trace_is_exact = true;
         item.matches_a_member = true;
         if (std::find(item.matched_members.begin(), item.matched_members.end(), member->id) ==
             item.matched_members.end()) {
           item.matched_members.push_back(member->id);
         }
-      } else if (comparison.match == TraceMatch::Prefix) {
+      } else if (comparison.match == TraceMatch::Prefix && !item.trace_is_exact) {
         item.trace_is_prefix = true;
         item.matches_a_member = true;
         if (std::find(item.matched_members.begin(), item.matched_members.end(), member->id) ==
@@ -567,8 +663,32 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
         }
       }
     }
-    any_matches_member = any_matches_member || item.matches_a_member;
   }
+
+  // One record that contradicts every member contradicts the plan, whatever the
+  // other records saw. Contradiction requires something to have been observed:
+  // a record with no hop trace at all is incomplete, not divergent.
+  const auto contradicting =
+      std::find_if(accepted.begin(), accepted.end(), [](const Working* item) {
+        return !item->matches_a_member && !item->hops.empty();
+      });
+  const bool structural = contradicting != accepted.end();
+  const Working& representative = structural ? **contradicting : *accepted.front();
+
+  // The member a record followed: the one it claims when its trace allows that,
+  // otherwise the one with the smallest identity.
+  const auto followed_member = [](const Working& item) {
+    if (item.matched_members.empty()) {
+      return MaybeId<PathId>{};
+    }
+    if (item.evidence.path.present() &&
+        std::find(item.matched_members.begin(), item.matched_members.end(),
+                  item.evidence.path.value()) != item.matched_members.end()) {
+      return item.evidence.path;
+    }
+    return MaybeId<PathId>(
+        *std::min_element(item.matched_members.begin(), item.matched_members.end()));
+  };
 
   // The reference path is a deterministic choice: the claimed path when it is a
   // member of the group, otherwise the member with the smallest identity.
@@ -579,16 +699,10 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
       reference = claimed;
     }
   }
-  if (reference == nullptr) {
-    for (const auto& evidence : request.evidence) {
-      if (!evidence.path.present()) {
-        continue;
-      }
-      const ExpectedPath* claimed = routes->find_path(evidence.path.value());
-      if (claimed != nullptr && claimed->group == group->id) {
-        reference = claimed;
-        break;
-      }
+  if (reference == nullptr && representative.evidence.path.present()) {
+    const ExpectedPath* claimed = routes->find_path(representative.evidence.path.value());
+    if (claimed != nullptr && claimed->group == group->id) {
+      reference = claimed;
     }
   }
   if (reference == nullptr && !members.empty()) {
@@ -598,10 +712,7 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
                                   });
   }
 
-  result.matched_path =
-      representative.matched_members.empty()
-          ? MaybeId<PathId>{}
-          : MaybeId<PathId>(representative.matched_members.front());
+  result.matched_path = followed_member(representative);
 
   const std::size_t distinct_members = [&]() {
     std::set<PathId> distinct;
@@ -711,27 +822,37 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   // reported only when the trace contradicts every member of the group, which
   // is what keeps a legitimate alternate member from looking like a mismatch.
   // ---------------------------------------------------------------------
-  // Contradiction requires something to have been observed. A record with no
-  // hop trace at all contradicts nothing; it is incomplete, not divergent.
-  const bool structural = !any_matches_member && !representative.hops.empty();
   if (structural && reference != nullptr) {
-    const std::size_t span = std::max(reference->hops.size(), representative.hops.size());
+    // A hop is missing only when the record says it saw the end of the path. A
+    // truncated trace did not look, and neither did a trace with a gap in it.
+    const bool trace_has_an_end =
+        representative.evidence.claimed_completeness() != EvidenceCompleteness::Partial;
+    std::vector<std::pair<std::uint32_t, const ObservedHop*>> positions;
+    for (const auto& hop : representative.hops) {
+      positions.emplace_back(hop.index, &hop);
+    }
+    if (trace_has_an_end) {
+      for (std::size_t i = std::size_t{representative.hops.back().index} + 1;
+           i < reference->hops.size(); ++i) {
+        positions.emplace_back(static_cast<std::uint32_t>(i), nullptr);
+      }
+    }
     bool order_violation = same_devices_different_order(reference->hops, representative.hops);
-    for (std::size_t i = 0; i < span; ++i) {
+    for (const auto& [i, observed] : positions) {
       HopDifference difference;
-      difference.index = static_cast<std::uint32_t>(i);
+      difference.index = i;
       const bool has_expected = i < reference->hops.size();
-      const bool has_observed = i < representative.hops.size();
+      const bool has_observed = observed != nullptr;
       difference.has_expected = has_expected;
       difference.has_observed = has_observed;
       if (has_expected) {
         difference.expected = reference->hops[i];
       }
       if (has_observed) {
-        difference.observed = representative.hops[i];
+        difference.observed = *observed;
       }
       if (has_expected && has_observed) {
-        DivergenceClass detail = per_hop_class(reference->hops[i], representative.hops[i]);
+        DivergenceClass detail = per_hop_class(reference->hops[i], *observed);
         if (order_violation && detail == DivergenceClass::DeviceMismatch) {
           detail = DivergenceClass::HopOrderViolation;
         }
@@ -752,31 +873,40 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   // Link identity that the plan declares but the evidence cannot support. A hop
   // that already diverged is excluded: its missing link is a consequence of the
   // divergence, not a second independent problem.
-  if (reference != nullptr) {
-    const std::size_t span = std::min(reference->hops.size(), representative.hops.size());
-    for (std::size_t i = 0; i < span; ++i) {
-      const bool already_diverged =
-          std::any_of(result.differences.begin(), result.differences.end(),
-                      [i](const HopDifference& difference) { return difference.index == i; });
-      if (already_diverged) {
-        continue;
-      }
-      if (!reference->hops[i].has_egress_link) {
-        continue;
-      }
-      if (!representative.hops[i].link.valid() ||
-          representative.hops[i].link_provenance == HopLinkProvenance::Absent) {
-        add_class(result.classes, DivergenceClass::LinkUnresolved);
-        completeness = EvidenceCompleteness::Partial;
-        result.completeness = completeness;
-        break;
-      }
+  // Every accepted record is held against the member it followed.
+  const auto link_unresolved = [&](const Working& item) {
+    const MaybeId<PathId> followed = followed_member(item);
+    const ExpectedPath* path = followed.present() ? routes->find_path(followed.value())
+                               : &item == &representative ? reference
+                                                          : nullptr;
+    if (path == nullptr) {
+      return false;
     }
+    return std::any_of(item.hops.begin(), item.hops.end(), [&](const ObservedHop& hop) {
+      if (hop.index >= path->hops.size() || !path->hops[hop.index].has_egress_link) {
+        return false;
+      }
+      const bool already_diverged =
+          &item == &representative &&
+          std::any_of(result.differences.begin(), result.differences.end(),
+                      [&hop](const HopDifference& difference) {
+                        return difference.index == hop.index;
+                      });
+      return !already_diverged &&
+             (!hop.link.valid() || hop.link_provenance == HopLinkProvenance::Absent);
+    });
+  };
+  if (std::any_of(accepted.begin(), accepted.end(),
+                  [&](const Working* item) { return link_unresolved(*item); })) {
+    add_class(result.classes, DivergenceClass::LinkUnresolved);
+    completeness = EvidenceCompleteness::Partial;
+    result.completeness = completeness;
   }
 
   // PathUnknownToPlan means the identity an observation names is not in the plan
   // at all. A trace that diverges from a path the plan does contain is a
   // structural divergence, not an unknown path.
+  bool path_unknown = false;
   {
     bool claimed_anything = false;
     bool claimed_identity_known = false;
@@ -793,9 +923,8 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
         }
       }
     }
-    if (request.path.present() && routes->find_path(request.path.value()) == nullptr) {
-      add_class(result.classes, DivergenceClass::PathUnknownToPlan);
-    } else if (claimed_anything && !claimed_identity_known) {
+    path_unknown = claimed_anything && !claimed_identity_known;
+    if (path_unknown) {
       add_class(result.classes, DivergenceClass::PathUnknownToPlan);
     }
   }
@@ -843,7 +972,7 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
         ": stale or unjudgeable evidence cannot validate current behaviour");
   }
 
-  if (outcome == MatchOutcome::Match && structural) {
+  if (outcome == MatchOutcome::Match && (structural || path_unknown)) {
     outcome = MatchOutcome::Divergent;
   }
 
@@ -866,6 +995,17 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
         "the observation is incomplete: an incomplete observation is never compliance");
   }
 
+  if (outcome == MatchOutcome::Match &&
+      std::any_of(accepted.begin(), accepted.end(), [](const Working* item) {
+        return !item->evidence.route_generation.present();
+      })) {
+    outcome = MatchOutcome::Indeterminate;
+    add_class(result.classes, DivergenceClass::EvidenceIncomplete);
+    result.rationale.push_back(
+        "the evidence does not name the route generation it observed, so it cannot validate the "
+        "current one");
+  }
+
   if (outcome == MatchOutcome::Match) {
     if (policy_.require_topology_for_match && !topology_matches) {
       outcome = MatchOutcome::Indeterminate;
@@ -885,7 +1025,7 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   }
 
   if (outcome == MatchOutcome::Match && group->members.size() > 0 &&
-      representative.matched_members.empty() && !any_matches_member) {
+      representative.matched_members.empty()) {
     // Unreachable by construction, but stated explicitly rather than assumed.
     outcome = MatchOutcome::Indeterminate;
     add_class(result.classes, DivergenceClass::EvidenceUnknown);
@@ -895,6 +1035,14 @@ Result<ComparisonResult> ComparisonEngine::compare(const ComparisonRequest& requ
   if (outcome == MatchOutcome::Match && !result.matched_path.present() && !members.empty()) {
     outcome = MatchOutcome::Indeterminate;
     add_class(result.classes, DivergenceClass::EvidenceUnknown);
+  }
+
+  if (outcome == MatchOutcome::Match) {
+    // Several members in use is what a multipath group is for. The result says
+    // so in multipath_ambiguous and in its consistency, and it is no finding.
+    result.classes.erase(std::remove(result.classes.begin(), result.classes.end(),
+                                     DivergenceClass::EvidenceAmbiguous),
+                         result.classes.end());
   }
 
   result.outcome = outcome;

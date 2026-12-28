@@ -18,6 +18,15 @@ bool same_subject(const HistoryRecord& record, MaybeId<PathGroupId> group, Maybe
   return false;
 }
 
+/// True when the record was evaluated longer before now than the window.
+bool outside_window(const HistoryRecord& record, TimePoint now, std::uint64_t window_nanos) {
+  if (!record.evaluated_at.is_set() || record.evaluated_at >= now) {
+    return false;
+  }
+  const Result<Duration> age = difference(now, record.evaluated_at);
+  return !age.has_value() || static_cast<std::uint64_t>(age.value().count()) > window_nanos;
+}
+
 } // namespace
 
 HistoryStore::HistoryStore(Limits limits) : limits_(limits) {}
@@ -41,30 +50,21 @@ Status HistoryStore::append(const ComparisonResult& result) {
   record.evaluated_at = result.evaluated_at;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  const MaybeId<PathGroupId> group = record.group;
+  const MaybeId<PathId> path = record.path;
   records_.push_back(std::move(record));
 
-  // Per subject bound: evict the oldest record of any subject that is over its
-  // own cap, oldest first, deterministically.
-  for (;;) {
-    std::size_t worst_count = 0;
-    std::size_t worst_index = records_.size();
-    for (std::size_t i = 0; i < records_.size(); ++i) {
-      std::size_t count = 0;
-      for (std::size_t j = 0; j < records_.size(); ++j) {
-        if (same_subject(records_[j], records_[i].group, records_[i].path)) {
-          ++count;
-        }
-      }
-      if (count > limits_.max_history_per_group && count > worst_count) {
-        worst_count = count;
-        worst_index = i;
-      }
-    }
-    if (worst_index == records_.size()) {
-      break;
-    }
-    records_.erase(records_.begin() + static_cast<std::ptrdiff_t>(worst_index));
+  // Per subject bound: evict the oldest records of the subject that is over its
+  // cap. Only the subject of the new record can be.
+  const auto of_subject = [group, path](const HistoryRecord& item) {
+    return same_subject(item, group, path);
+  };
+  auto over = static_cast<std::uint64_t>(
+      std::count_if(records_.begin(), records_.end(), of_subject));
+  while (over > limits_.max_history_per_group) {
+    records_.erase(std::find_if(records_.begin(), records_.end(), of_subject));
     ++evicted_by_limit_;
+    --over;
   }
 
   while (records_.size() > limits_.max_history_records) {
@@ -99,12 +99,10 @@ HistoryQueryResult HistoryStore::query(const HistoryQuery& request) const {
       ++result.excluded_by_filter;
       continue;
     }
-    if (request.apply_window && request.now.is_set() && record.evaluated_at.is_set()) {
-      const std::int64_t age = request.now.unix_nanos() - record.evaluated_at.unix_nanos();
-      if (age > 0 && static_cast<std::uint64_t>(age) > limits_.history_window_nanos) {
-        ++result.excluded_by_window;
-        continue;
-      }
+    if (request.apply_window && request.now.is_set() &&
+        outside_window(record, request.now, limits_.history_window_nanos)) {
+      ++result.excluded_by_window;
+      continue;
     }
     selected.push_back(&record);
   }
@@ -136,20 +134,17 @@ Result<std::size_t> HistoryStore::prune(TimePoint now) {
     return Error{ErrorCode::InvalidArgument, "history prune requires an evaluation time"};
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  std::size_t removed = 0;
-  while (!records_.empty()) {
-    const HistoryRecord& oldest = records_.front();
-    if (!oldest.evaluated_at.is_set()) {
-      break;
-    }
-    const std::int64_t age = now.unix_nanos() - oldest.evaluated_at.unix_nanos();
-    if (age <= 0 || static_cast<std::uint64_t>(age) <= limits_.history_window_nanos) {
-      break;
-    }
-    records_.pop_front();
-    ++removed;
-    ++evicted_by_window_;
-  }
+  // Restored records and a clock that was set back leave old records behind
+  // younger ones, so every record is looked at.
+  const std::size_t before = records_.size();
+  records_.erase(std::remove_if(records_.begin(), records_.end(),
+                                [this, now](const HistoryRecord& record) {
+                                  return outside_window(record, now,
+                                                        limits_.history_window_nanos);
+                                }),
+                 records_.end());
+  const std::size_t removed = before - records_.size();
+  evicted_by_window_ += removed;
   return removed;
 }
 

@@ -128,6 +128,8 @@ class PATHOBS_API PersistentStore {
  private:
   Status write_header_slot(std::uint64_t generation, std::uint32_t restart_count, bool clean,
                            TimePoint created, TimePoint opened);
+  Status write_next_header(bool clean, TimePoint opened);
+  Error append_failed(const char* what);
   Result<std::uint64_t> scan(bool truncate_corrupt_tail);
   void close();
 
@@ -143,6 +145,7 @@ class PATHOBS_API PersistentStore {
   std::uint64_t size_bytes_{0};
   std::uint64_t next_sequence_{1};
   std::uint64_t active_slot_{0};
+  bool marked_clean_{false};
 };
 
 } // namespace pathobs

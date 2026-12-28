@@ -18,6 +18,8 @@
 #include "pathobs/transport.hpp"
 #include "pathobs/version.hpp"
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +76,54 @@ Options parse_options(int argc, char** argv) {
   return options;
 }
 
+/// Every number a command reads. A text that is no number, or a number that
+/// would have to be cut, is a mistake of the caller and not a zero.
+bool numbers_are_usable(const Options& options) {
+  struct Numeric {
+    const char* name;
+    std::uint64_t highest;
+  };
+  static constexpr Numeric kNumbers[] = {
+      {"seed", UINT64_MAX},
+      {"hops", UINT32_MAX},
+      {"multipath", UINT32_MAX},
+      {"evidence-count", UINT32_MAX},
+      {"first-sequence", UINT64_MAX},
+      {"epoch", UINT64_MAX},
+      {"incarnation", UINT64_MAX},
+      {"route-generation", UINT64_MAX},
+      {"topology-generation", UINT64_MAX},
+      {"revision", UINT64_MAX},
+      {"port", UINT16_MAX},
+  };
+  const auto refuse = [](const std::string& name, const std::string& text) {
+    std::fprintf(stderr, "pathobs_node: --%s cannot be %s\n", name.c_str(), text.c_str());
+    return false;
+  };
+  for (const auto& numeric : kNumbers) {
+    const auto it = options.values.find(numeric.name);
+    if (it == options.values.end()) {
+      continue;
+    }
+    const char* end = it->second.data() + it->second.size();
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(it->second.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > numeric.highest) {
+      return refuse(it->first, it->second);
+    }
+  }
+  const auto age = options.values.find("evidence-age-nanos");
+  if (age != options.values.end()) {
+    const char* end = age->second.data() + age->second.size();
+    std::int64_t value = 0;
+    const auto parsed = std::from_chars(age->second.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      return refuse(age->first, age->second);
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -85,6 +135,9 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  if (!numbers_are_usable(options)) {
+    return 2;
+  }
   const std::uint16_t port = static_cast<std::uint16_t>(options.number("port", 0));
   const std::string scenario = options.text("scenario", "match");
   const Limits limits = default_limits();

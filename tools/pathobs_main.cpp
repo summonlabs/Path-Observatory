@@ -13,8 +13,11 @@
 #include "pathobs/transport.hpp"
 #include "pathobs/version.hpp"
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -74,6 +77,58 @@ Options parse_options(int argc, char** argv, int first) {
   return options;
 }
 
+/// Every number a command reads. A text that is no number, or a number that
+/// would have to be cut, is a mistake of the caller and not a zero.
+bool numbers_are_usable(const Options& options) {
+  struct Numeric {
+    const char* name;
+    std::uint64_t highest;
+  };
+  static constexpr Numeric kNumbers[] = {
+      {"seed", UINT64_MAX},
+      {"hops", UINT32_MAX},
+      {"multipath", UINT32_MAX},
+      {"evidence-count", UINT32_MAX},
+      {"first-sequence", UINT64_MAX},
+      {"epoch", UINT64_MAX},
+      {"incarnation", UINT64_MAX},
+      {"route-generation", UINT64_MAX},
+      {"topology-generation", UINT64_MAX},
+      {"revision", UINT64_MAX},
+      {"port", UINT16_MAX},
+      {"workers", UINT32_MAX},
+      {"limit", UINT64_MAX},
+      {"group", UINT64_MAX},
+      {"count", UINT64_MAX},
+  };
+  const auto refuse = [](const std::string& name, const std::string& text) {
+    std::fprintf(stderr, "pathobs: --%s cannot be %s\n", name.c_str(), text.c_str());
+    return false;
+  };
+  for (const auto& numeric : kNumbers) {
+    const auto it = options.values.find(numeric.name);
+    if (it == options.values.end()) {
+      continue;
+    }
+    const char* end = it->second.data() + it->second.size();
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(it->second.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > numeric.highest) {
+      return refuse(it->first, it->second);
+    }
+  }
+  const auto age = options.values.find("evidence-age-nanos");
+  if (age != options.values.end()) {
+    const char* end = age->second.data() + age->second.size();
+    std::int64_t value = 0;
+    const auto parsed = std::from_chars(age->second.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      return refuse(age->first, age->second);
+    }
+  }
+  return true;
+}
+
 int usage() {
   std::printf(
       "Path Observatory %s\n"
@@ -90,18 +145,6 @@ int usage() {
       "  serve     --port N [--store DIR --count N --pretty]\n",
       version_string());
   return 2;
-}
-
-std::string read_file(const std::string& path, bool& ok) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) {
-    ok = false;
-    return {};
-  }
-  std::ostringstream buffer;
-  buffer << stream.rdbuf();
-  ok = true;
-  return buffer.str();
 }
 
 synthetic::LabOptions lab_options(const Options& options) {
@@ -326,7 +369,7 @@ int command_export(const Options& options) {
   }
 
   std::ostringstream out;
-  out << "{" << (pretty ? "\n" : "");
+  out << "{" << (pretty ? "\n" : "") << "\"recovery\":";
   out << documents::to_json(store->recovery(), pretty);
   out << (pretty ? ",\n" : ",");
   out << "\"records\":[";
@@ -393,6 +436,11 @@ int command_export(const Options& options) {
       return 1;
     }
     stream << document;
+    stream.close();
+    if (!stream) {
+      std::fprintf(stderr, "pathobs: writing %s failed\n", options.get("out", "").c_str());
+      return 1;
+    }
   } else {
     std::cout << document << std::endl;
   }
@@ -512,16 +560,20 @@ int command_serve(const Options& options) {
         Result<ObservedPathEvidence> evidence = codec::decode_exact<ObservedPathEvidence>(
             std::span<const std::byte>(frame.value().payload.data(), frame.value().payload.size()),
             server_options.limits);
+        // Every evidence frame is answered: the observer waits for the answer
+        // before it sends anything else.
+        bool taken = false;
         if (!evidence.has_value()) {
           std::fprintf(stderr, "pathobs: bad evidence frame: %s\n",
                        describe(evidence.error()).c_str());
-          continue;
+        } else {
+          const Result<IngestResult> ingested = runtime->ingest_evidence(evidence.value());
+          if (!ingested.has_value()) {
+            return fail(ingested.error());
+          }
+          taken = ingested.value().accepted;
         }
-        const Result<IngestResult> ingested = runtime->ingest_evidence(evidence.value());
-        if (!ingested.has_value()) {
-          return fail(ingested.error());
-        }
-        const std::string ack = ingested.value().accepted ? "accepted" : "rejected";
+        const std::string ack = taken ? "accepted" : "rejected";
         const Status sent = channel.value().send(
             transport::FrameType::Ack,
             std::span<const std::byte>(reinterpret_cast<const std::byte*>(ack.data()),
@@ -556,6 +608,9 @@ int main(int argc, char** argv) {
   }
   const std::string command = argv[1];
   const Options options = parse_options(argc, argv, 2);
+  if (!numbers_are_usable(options)) {
+    return 2;
+  }
 
   if (command == "version") {
     std::printf("%s\n", build_description().c_str());

@@ -8,7 +8,31 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace pathobs::testing {
+namespace {
+
+// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+} // namespace
 
 std::vector<TestCase>& registry() {
   static std::vector<TestCase> cases;
@@ -29,6 +53,17 @@ void fail(const char* file, int line, const std::string& message) {
 }
 
 int run_all(int argc, char** argv) {
+  bind_children_to_this_process();
+  if (argc == 3 && std::strcmp(argv[1], "--case") == 0) {
+    const std::string name = argv[2];
+    const auto found = std::find_if(registry().begin(), registry().end(),
+                                    [&name](const TestCase& test) { return test.name == name; });
+    if (found == registry().end()) {
+      return 2;
+    }
+    const TestCase only = *found;
+    registry().assign(1, only);
+  }
   std::string filter;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {

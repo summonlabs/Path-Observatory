@@ -13,6 +13,9 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#else
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 namespace pathobs {
@@ -67,22 +70,56 @@ std::uint64_t get_u64(const std::uint8_t* in) {
 std::int64_t get_i64(const std::uint8_t* in) { return static_cast<std::int64_t>(get_u64(in)); }
 
 std::string io_error(const char* what, const std::filesystem::path& path) {
-  return std::string(what) + " failed for " + path.string();
+  // The narrow form of a path cannot hold every name a file can have.
+  const std::u8string name = path.u8string();
+  return std::string(what) + " failed for " + std::string(name.begin(), name.end());
 }
 
-/// Portable file open. The Windows CRT deprecates fopen and suggests fopen_s;
-/// using the checked variant keeps this translation unit free of warning
-/// suppressions.
+/// Portable file open. On Windows the wide checked variant is used: it keeps
+/// this translation unit free of warning suppressions and takes every name a
+/// file can have. It also refuses a file that is already open. Elsewhere a lock
+/// does that, because one store file has one owner.
 std::FILE* open_file(const std::filesystem::path& path, const char* mode) {
 #if defined(_WIN32)
   std::FILE* handle = nullptr;
-  if (::fopen_s(&handle, path.string().c_str(), mode) != 0) {
+  const std::wstring wide_mode(mode, mode + std::strlen(mode));
+  if (::_wfopen_s(&handle, path.c_str(), wide_mode.c_str()) != 0) {
     return nullptr;
   }
   return handle;
 #else
-  return std::fopen(path.string().c_str(), mode);
+  std::FILE* handle = std::fopen(path.c_str(), mode);
+  const bool reads_only = std::strcmp(mode, "rb") == 0;
+  if (handle != nullptr &&
+      ::flock(::fileno(handle), (reads_only ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
+    std::fclose(handle);
+    return nullptr;
+  }
+  return handle;
 #endif
+}
+
+bool truncate_file(std::FILE* handle, std::uint64_t bytes) {
+#if defined(_WIN32)
+  return ::_chsize_s(::_fileno(handle), static_cast<long long>(bytes)) == 0;
+#else
+  return ::ftruncate(::fileno(handle), static_cast<off_t>(bytes)) == 0;
+#endif
+}
+
+/// True when the file holds nothing but the zeros a store starts with: it is
+/// empty, or its creation was interrupted before the first header was written.
+Result<bool> creation_was_unfinished(std::FILE* handle) {
+  std::array<std::uint8_t, kStoreHeaderBytes + 1> head{};
+  if (std::fseek(handle, 0, SEEK_SET) != 0) {
+    return Error{ErrorCode::IoFailure, "fseek failed while reading the store header"};
+  }
+  const std::size_t read = std::fread(head.data(), 1, head.size(), handle);
+  if (std::ferror(handle) != 0) {
+    return Error{ErrorCode::IoFailure, "fread failed while reading the store header"};
+  }
+  return read <= kStoreHeaderBytes &&
+         std::all_of(head.begin(), head.end(), [](std::uint8_t byte) { return byte == 0; });
 }
 
 Result<HeaderSlot> read_header_slot(std::FILE* handle, std::uint64_t slot_index) {
@@ -92,6 +129,9 @@ Result<HeaderSlot> read_header_slot(std::FILE* handle, std::uint64_t slot_index)
   }
   const std::size_t read = std::fread(slot.data(), 1, slot.size(), handle);
   HeaderSlot out;
+  if (std::ferror(handle) != 0) {
+    return Error{ErrorCode::IoFailure, "fread failed while reading a header slot"};
+  }
   if (read != slot.size()) {
     return out;
   }
@@ -188,7 +228,8 @@ PersistentStore::PersistentStore(PersistentStore&& other) noexcept
       record_count_(other.record_count_),
       size_bytes_(other.size_bytes_),
       next_sequence_(other.next_sequence_),
-      active_slot_(other.active_slot_) {
+      active_slot_(other.active_slot_),
+      marked_clean_(other.marked_clean_) {
   other.handle_ = nullptr;
 }
 
@@ -203,6 +244,7 @@ PersistentStore& PersistentStore::operator=(PersistentStore&& other) noexcept {
     size_bytes_ = other.size_bytes_;
     next_sequence_ = other.next_sequence_;
     active_slot_ = other.active_slot_;
+    marked_clean_ = other.marked_clean_;
     other.handle_ = nullptr;
   }
   return *this;
@@ -221,7 +263,7 @@ namespace {
 /// Write one header slot into an arbitrary handle. Shared by the live store and
 /// by compaction, so a rewritten store is indistinguishable from a store that
 /// was closed and reopened.
-void write_slot(std::FILE* handle, std::uint64_t slot_index, std::uint64_t generation,
+bool write_slot(std::FILE* handle, std::uint64_t slot_index, std::uint64_t generation,
                 std::uint32_t restart_count, bool clean, TimePoint created, TimePoint opened) {
   std::array<std::uint8_t, kStoreHeaderSlotBytes> slot{};
   std::memcpy(slot.data(), kMagic.data(), kMagic.size());
@@ -237,18 +279,34 @@ void write_slot(std::FILE* handle, std::uint64_t slot_index, std::uint64_t gener
   put_u32(slot.data() + 56,
           crc32c(std::span<const std::byte>(reinterpret_cast<const std::byte*>(slot.data()), 56)));
   put_u32(slot.data() + 60, 0u);
-  std::fseek(handle, static_cast<long>(slot_index * kStoreHeaderSlotBytes), SEEK_SET);
-  std::fwrite(slot.data(), 1, slot.size(), handle);
+  return std::fseek(handle, static_cast<long>(slot_index * kStoreHeaderSlotBytes), SEEK_SET) ==
+             0 &&
+         std::fwrite(slot.data(), 1, slot.size(), handle) == slot.size() &&
+         std::fflush(handle) == 0;
 }
 
 } // namespace
 
 Status PersistentStore::write_header_slot(std::uint64_t generation, std::uint32_t restart_count,
                                           bool clean, TimePoint created, TimePoint opened) {
-  write_slot(handle_, active_slot_, generation, restart_count, clean, created, opened);
-  if (std::fflush(handle_) != 0) {
-    return Error{ErrorCode::IoFailure, io_error("fflush", path_)};
+  if (!write_slot(handle_, active_slot_, generation, restart_count, clean, created, opened)) {
+    return Error{ErrorCode::IoFailure, io_error("writing the header", path_)};
   }
+  return ok();
+}
+
+Status PersistentStore::write_next_header(bool clean, TimePoint opened) {
+  const std::uint64_t previous_slot = active_slot_;
+  active_slot_ = active_slot_ == 0 ? 1 : 0;
+  const Status status = write_header_slot(recovery_.header_generation + 1, recovery_.restart_count,
+                                          clean, recovery_.created_at, opened);
+  if (!status.has_value()) {
+    active_slot_ = previous_slot;
+    return status;
+  }
+  recovery_.header_generation += 1;
+  recovery_.incarnation = StoreIncarnationId::from_value(recovery_.header_generation);
+  marked_clean_ = clean;
   return ok();
 }
 
@@ -269,19 +327,17 @@ Result<PersistentStore> PersistentStore::open(const std::filesystem::path& path,
 
   store.handle_ = open_file(path, options.read_only ? "rb" : "r+b");
   if (store.handle_ == nullptr && !options.read_only) {
-    store.handle_ = open_file(path, "w+b");
+    // Only a file that does not exist is created. One that exists and could not
+    // be opened belongs to somebody, and stays as it is.
+    store.handle_ = open_file(path, "w+bx");
   }
   if (store.handle_ == nullptr) {
     return Error{ErrorCode::IoFailure, io_error("fopen", path)};
   }
 
-  std::error_code size_error;
-  const auto file_size = std::filesystem::file_size(path, size_error);
-  if (size_error) {
-    return Error{ErrorCode::IoFailure, io_error("file_size", path), size_error.message()};
-  }
-
-  if (file_size < kStoreHeaderBytes) {
+  PATHOBS_TRY(unfinished, creation_was_unfinished(store.handle_));
+  bool header_pending = false;
+  if (unfinished) {
     if (options.read_only) {
       return Error{ErrorCode::CorruptStore, "store is too short to contain a header"};
     }
@@ -335,31 +391,30 @@ Result<PersistentStore> PersistentStore::open(const std::filesystem::path& path,
       store.active_slot_ = chosen_slot;
     } else {
       store.active_slot_ = chosen_slot == 0 ? 1 : 0;
-      const Status written =
-          store.write_header_slot(chosen->generation + 1, chosen->restart_count + 1, false,
-                                  store.recovery_.created_at, now);
-      if (!written.has_value()) {
-        return written.error();
-      }
-      store.recovery_.header_generation = chosen->generation + 1;
-      store.recovery_.restart_count = chosen->restart_count + 1;
+      header_pending = true;
     }
   }
-
-  store.recovery_.incarnation = StoreIncarnationId::from_value(
-      store.recovery_.header_generation == 0 ? 1 : store.recovery_.header_generation);
 
   PATHOBS_TRY(valid_records, store.scan(!options.read_only));
   store.recovery_.valid_records = valid_records;
   store.record_count_ = valid_records;
   store.next_sequence_ = valid_records + 1;
-
-  if (std::fseek(store.handle_, 0, SEEK_END) != 0) {
-    return Error{ErrorCode::IoFailure, io_error("fseek", path)};
-  }
-  const long end = std::ftell(store.handle_);
-  store.size_bytes_ = end < 0 ? 0 : static_cast<std::uint64_t>(end);
   store.recovery_.bytes = store.size_bytes_;
+
+  if (header_pending) {
+    // Written last: a store that is refused has not been opened, so it counts
+    // no restart and keeps the mark of its last shutdown.
+    const Status written = store.write_header_slot(store.recovery_.header_generation + 1,
+                                                   store.recovery_.restart_count + 1, false,
+                                                   store.recovery_.created_at, now);
+    if (!written.has_value()) {
+      return written.error();
+    }
+    ++store.recovery_.header_generation;
+    ++store.recovery_.restart_count;
+  }
+  store.recovery_.incarnation = StoreIncarnationId::from_value(
+      store.recovery_.header_generation == 0 ? 1 : store.recovery_.header_generation);
   return store;
 }
 
@@ -374,6 +429,9 @@ Result<std::uint64_t> PersistentStore::scan(bool truncate_corrupt_tail) {
 
   for (;;) {
     const std::size_t read = std::fread(header.data(), 1, header.size(), handle_);
+    if (std::ferror(handle_) != 0) {
+      return Error{ErrorCode::IoFailure, io_error("fread", path_)};
+    }
     if (read == 0) {
       break;
     }
@@ -383,6 +441,7 @@ Result<std::uint64_t> PersistentStore::scan(bool truncate_corrupt_tail) {
         return Error{ErrorCode::TruncatedInput, "store ends inside a record header"};
       }
       recovery_.corrupt_tail_truncated = true;
+      recovery_.invalid_records = 1;
       recovery_.truncate_offset = offset;
       recovery_.truncate_detail = "store ends inside a record header";
       break;
@@ -396,13 +455,25 @@ Result<std::uint64_t> PersistentStore::scan(bool truncate_corrupt_tail) {
     const std::uint32_t computed_header_crc = crc32c(std::span<const std::byte>(
         reinterpret_cast<const std::byte*>(header.data()), 20));
 
-    bool record_valid = header_crc == computed_header_crc &&
-                        payload_bytes <= options_.limits.max_store_record_bytes &&
-                        parse_record_type(type_raw).has_value();
+    bool record_valid = header_crc == computed_header_crc;
     if (record_valid) {
+      // An intact header describes a record somebody wrote on purpose. A record
+      // this configuration or this version cannot take is not debris.
+      if (payload_bytes > options_.limits.max_store_record_bytes) {
+        return Error{ErrorCode::CapacityExceeded,
+                     "store holds a record above the configured record bound",
+                     "offset " + std::to_string(offset)};
+      }
+      const Result<RecordType> type = parse_record_type(type_raw);
+      if (!type.has_value()) {
+        return type.error();
+      }
       std::vector<std::byte> payload(payload_bytes);
       if (payload_bytes > 0 &&
           std::fread(payload.data(), 1, payload_bytes, handle_) != payload_bytes) {
+        if (std::ferror(handle_) != 0) {
+          return Error{ErrorCode::IoFailure, io_error("fread", path_)};
+        }
         record_valid = false;
       } else if (crc32c(std::span<const std::byte>(payload.data(), payload.size())) != payload_crc) {
         record_valid = false;
@@ -416,6 +487,7 @@ Result<std::uint64_t> PersistentStore::scan(bool truncate_corrupt_tail) {
                      "offset " + std::to_string(offset)};
       }
       recovery_.corrupt_tail_truncated = true;
+      recovery_.invalid_records = 1;
       recovery_.truncate_offset = offset;
       recovery_.truncate_detail = "record failed its integrity check";
       break;
@@ -433,17 +505,13 @@ Result<std::uint64_t> PersistentStore::scan(bool truncate_corrupt_tail) {
     if (std::fflush(handle_) != 0) {
       return Error{ErrorCode::IoFailure, io_error("fflush", path_)};
     }
-#if defined(_WIN32)
-    if (_chsize_s(_fileno(handle_), static_cast<long long>(recovery_.truncate_offset)) != 0) {
-      return Error{ErrorCode::IoFailure, io_error("_chsize_s", path_)};
+    if (!truncate_file(handle_, recovery_.truncate_offset)) {
+      return Error{ErrorCode::IoFailure, io_error("truncating the tail", path_)};
     }
-#else
-    if (ftruncate(fileno(handle_), static_cast<off_t>(recovery_.truncate_offset)) != 0) {
-      return Error{ErrorCode::IoFailure, io_error("ftruncate", path_)};
-    }
-#endif
   }
 
+  // Every byte up to here has been read, which holds for any size of file.
+  size_bytes_ = offset;
   return valid;
 }
 
@@ -467,6 +535,14 @@ Status PersistentStore::append(RecordType type, std::span<const std::byte> paylo
     return Error{ErrorCode::CapacityExceeded, "store has reached its configured byte bound"};
   }
 
+  if (marked_clean_) {
+    // The store is in use again, so a crash from here on is a crash.
+    const Status reopened = write_next_header(false, recovery_.opened_at);
+    if (!reopened.has_value()) {
+      return reopened;
+    }
+  }
+
   std::array<std::uint8_t, kStoreRecordHeaderBytes> header{};
   write_record_header(header.data(), payload.size(), type, next_sequence_, crc32c(payload));
 
@@ -474,20 +550,32 @@ Status PersistentStore::append(RecordType type, std::span<const std::byte> paylo
     return Error{ErrorCode::IoFailure, io_error("fseek", path_)};
   }
   if (std::fwrite(header.data(), 1, header.size(), handle_) != header.size()) {
-    return Error{ErrorCode::IoFailure, io_error("fwrite", path_)};
+    return append_failed("fwrite");
   }
   if (!payload.empty() &&
       std::fwrite(payload.data(), 1, payload.size(), handle_) != payload.size()) {
-    return Error{ErrorCode::IoFailure, io_error("fwrite", path_)};
+    return append_failed("fwrite");
   }
   if (std::fflush(handle_) != 0) {
-    return Error{ErrorCode::IoFailure, io_error("fflush", path_)};
+    return append_failed("fflush");
   }
 
   ++record_count_;
   size_bytes_ += record_bytes;
   ++next_sequence_;
   return ok();
+}
+
+/// Take back what a failed append left in the file. Recovery stops at the first
+/// partial record, so it would hide every record that is appended after it.
+Error PersistentStore::append_failed(const char* what) {
+  std::clearerr(handle_);
+  const bool flushed = std::fflush(handle_) == 0;
+  std::clearerr(handle_);
+  if (!truncate_file(handle_, size_bytes_) || !flushed) {
+    close();
+  }
+  return Error{ErrorCode::IoFailure, io_error(what, path_)};
 }
 
 Result<std::vector<StoredRecord>> PersistentStore::read_all() const {
@@ -506,6 +594,10 @@ Result<std::vector<StoredRecord>> PersistentStore::read_all() const {
   std::array<std::uint8_t, kStoreRecordHeaderBytes> header{};
   for (;;) {
     const std::size_t read = std::fread(header.data(), 1, header.size(), handle);
+    if (std::ferror(handle) != 0) {
+      std::clearerr(handle);
+      return Error{ErrorCode::IoFailure, io_error("fread", path_)};
+    }
     if (read == 0) {
       break;
     }
@@ -566,13 +658,20 @@ Result<std::size_t> PersistentStore::compact(std::size_t keep_newest) {
     return Error{ErrorCode::IoFailure, io_error("fopen", temporary)};
   }
 
+  const auto abandon = [&temporary](std::FILE* handle, const char* what) {
+    std::fclose(handle);
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    return Error{ErrorCode::IoFailure, io_error(what, temporary)};
+  };
+
   const std::array<std::uint8_t, kStoreHeaderBytes> zero{};
   if (std::fwrite(zero.data(), 1, zero.size(), out) != zero.size()) {
-    std::fclose(out);
-    return Error{ErrorCode::IoFailure, io_error("fwrite", temporary)};
+    return abandon(out, "fwrite");
   }
 
   std::uint64_t written = 0;
+  std::uint64_t written_bytes = kStoreHeaderBytes;
   for (std::size_t i = first; i < records.size(); ++i) {
     const StoredRecord& record = records[i];
     std::array<std::uint8_t, kStoreRecordHeaderBytes> header{};
@@ -583,35 +682,46 @@ Result<std::size_t> PersistentStore::compact(std::size_t keep_newest) {
         (!record.payload.empty() &&
          std::fwrite(record.payload.data(), 1, record.payload.size(), out) !=
              record.payload.size())) {
-      std::fclose(out);
-      return Error{ErrorCode::IoFailure, io_error("fwrite", temporary)};
+      return abandon(out, "fwrite");
     }
     ++written;
+    written_bytes += kStoreRecordHeaderBytes + record.payload.size();
   }
   // The rewritten file carries a real header before it replaces the original, so
   // a crash between the rename and the reopen still leaves a store that opens.
-  write_slot(out, 0, recovery_.header_generation + 1, recovery_.restart_count, false,
-             recovery_.created_at, recovery_.opened_at);
-  if (std::fflush(out) != 0) {
-    std::fclose(out);
-    return Error{ErrorCode::IoFailure, io_error("fflush", temporary)};
+  if (!write_slot(out, 0, recovery_.header_generation + 1, recovery_.restart_count, false,
+                  recovery_.created_at, recovery_.opened_at)) {
+    return abandon(out, "writing the header");
   }
-  std::fclose(out);
+  if (std::fclose(out) != 0) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    return Error{ErrorCode::IoFailure, io_error("fclose", temporary)};
+  }
 
   close();
   std::error_code rename_error;
   std::filesystem::rename(temporary, path_, rename_error);
+  // Either way the store goes on with the file that now has its name: the
+  // compacted one, or the original when it could not be replaced. Compaction is
+  // neither a restart nor a shutdown, so nothing is recovered here.
+  handle_ = open_file(path_, "r+b");
   if (rename_error) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
     return Error{ErrorCode::IoFailure, "compaction could not replace the store",
                  rename_error.message()};
   }
-  const std::filesystem::path reopened_path = path_;
-  const TimePoint opened_at = recovery_.opened_at;
-  Result<PersistentStore> reopened = open(reopened_path, options_, opened_at);
-  if (!reopened.has_value()) {
-    return reopened.error();
+  if (handle_ == nullptr) {
+    return Error{ErrorCode::IoFailure, io_error("fopen", path_)};
   }
-  *this = std::move(reopened).value();
+  record_count_ = written;
+  size_bytes_ = written_bytes;
+  next_sequence_ = written + 1;
+  active_slot_ = 0;
+  marked_clean_ = false;
+  recovery_.header_generation += 1;
+  recovery_.incarnation = StoreIncarnationId::from_value(recovery_.header_generation);
   return keep;
 }
 
@@ -622,17 +732,7 @@ Status PersistentStore::mark_clean(TimePoint now) {
   if (handle_ == nullptr) {
     return Error{ErrorCode::InvalidState, "mark_clean on a closed store"};
   }
-  const std::uint64_t previous_slot = active_slot_;
-  active_slot_ = active_slot_ == 0 ? 1 : 0;
-  const Status status = write_header_slot(recovery_.header_generation + 1, recovery_.restart_count,
-                                          true, recovery_.created_at, now);
-  if (!status.has_value()) {
-    active_slot_ = previous_slot;
-    return status;
-  }
-  recovery_.header_generation += 1;
-  recovery_.incarnation = StoreIncarnationId::from_value(recovery_.header_generation);
-  return ok();
+  return write_next_header(true, now);
 }
 
 } // namespace pathobs

@@ -77,6 +77,17 @@ Result<TimePoint> require_time(const JsonValue& object, std::string_view key) {
   return TimePoint::parse_rfc3339(text);
 }
 
+/// A member that is held in 32 bits. A larger one is refused: cut to size it
+/// would name another position.
+Result<std::uint32_t> optional_u32(const JsonValue& object, std::string_view key,
+                                   std::uint64_t fallback) {
+  PATHOBS_TRY(value, optional_u64(object, key, fallback));
+  if (value > UINT32_MAX) {
+    return Error{ErrorCode::OutOfRange, "member does not fit in 32 bits: " + std::string(key)};
+  }
+  return static_cast<std::uint32_t>(value);
+}
+
 Result<TimePoint> optional_time(const JsonValue& object, std::string_view key, TimePoint fallback) {
   const JsonValue* value = optional_member(object, key);
   if (value == nullptr || value->is_null()) {
@@ -84,6 +95,10 @@ Result<TimePoint> optional_time(const JsonValue& object, std::string_view key, T
   }
   if (!value->is_string()) {
     return Error{ErrorCode::InvalidFormat, "member is not a timestamp: " + std::string(key)};
+  }
+  if (value->as_string() == TimePoint::unset().to_rfc3339()) {
+    // What to_json writes for an instant that was never stated.
+    return TimePoint::unset();
   }
   PATHOBS_TRY(parsed, TimePoint::parse_rfc3339(value->as_string()));
   return parsed;
@@ -296,8 +311,8 @@ Result<TopologyGeneration> parse_topology_generation(std::string_view text, cons
       record.device = device;
       PATHOBS_TRY(name, optional_text(item, "name", std::string{}));
       record.name = std::move(name);
-      PATHOBS_TRY(index, optional_u64(item, "index", 0));
-      record.index = static_cast<std::uint32_t>(index);
+      PATHOBS_TRY(index, optional_u32(item, "index", 0));
+      record.index = index;
       generation.ports.push_back(std::move(record));
     }
   }
@@ -443,8 +458,8 @@ Result<RouteGeneration> parse_route_generation(std::string_view text, const Limi
       PATHOBS_TRY(hop_raw, require_u64(hop_item, "id"));
       PATHOBS_TRY(hop_id, to_id<HopId>(hop_raw, "hop"));
       hop.id = hop_id;
-      PATHOBS_TRY(index, optional_u64(hop_item, "index", expected_index));
-      hop.index = static_cast<std::uint32_t>(index);
+      PATHOBS_TRY(index, optional_u32(hop_item, "index", expected_index));
+      hop.index = index;
       PATHOBS_TRY(device_raw, require_u64(hop_item, "device"));
       PATHOBS_TRY(device, to_id<DeviceId>(device_raw, "hop device"));
       hop.device = device;
@@ -559,8 +574,9 @@ Result<ObservedPathEvidence> parse_evidence(std::string_view text, const Limits&
     bool first = true;
     for (const auto& item : hops->items()) {
       ObservedHop hop;
-      PATHOBS_TRY(index, optional_u64(item, "index", first ? 0 : previous + 1));
-      hop.index = static_cast<std::uint32_t>(index);
+      PATHOBS_TRY(index,
+                  optional_u32(item, "index", first ? 0 : std::uint64_t{previous} + 1));
+      hop.index = index;
       PATHOBS_TRY(device_raw, require_u64(item, "device"));
       PATHOBS_TRY(device, to_id<DeviceId>(device_raw, "hop device"));
       hop.device = device;
@@ -842,12 +858,14 @@ std::string to_json(const ComparisonResult& value, bool pretty) {
     JsonValue item = JsonValue::make_object();
     set_u64(item, "index", difference.index);
     set_string(item, "detail", to_code(difference.detail));
-    if (difference.has_expected) {
+    // A comparison that was read back from a store knows which hop differed, but
+    // no longer how.
+    if (difference.has_expected && difference.expected.device.valid()) {
       set_u64(item, "expected_device", difference.expected.device.value());
       set_u64(item, "expected_ingress", difference.expected.ingress.value());
       set_u64(item, "expected_egress", difference.expected.egress.value());
     }
-    if (difference.has_observed) {
+    if (difference.has_observed && difference.observed.device.valid()) {
       set_u64(item, "observed_device", difference.observed.device.value());
       if (difference.observed.ingress.valid()) {
         set_u64(item, "observed_ingress", difference.observed.ingress.value());

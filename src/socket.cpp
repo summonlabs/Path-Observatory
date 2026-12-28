@@ -12,7 +12,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#if defined(_MSC_VER)
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -30,9 +32,11 @@ namespace {
 #if defined(_WIN32)
 constexpr std::uintptr_t kInvalid = static_cast<std::uintptr_t>(INVALID_SOCKET);
 using RawSocket = SOCKET;
+using ChunkSize = int;
 #else
 constexpr std::uintptr_t kInvalid = static_cast<std::uintptr_t>(-1);
 using RawSocket = int;
+using ChunkSize = std::size_t;
 #endif
 
 std::mutex g_init_mutex;
@@ -75,6 +79,32 @@ void shutdown_raw(RawSocket handle, int how) noexcept {
 /// pin the caller for the lifetime of the process.
 constexpr int kConnectTimeoutMillis = 10000;
 
+#if defined(MSG_NOSIGNAL)
+// A peer that has gone is an error of the send, not the end of this process.
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+/// True when the call was only disturbed: it says nothing about the socket.
+bool call_was_interrupted() noexcept {
+#if defined(_WIN32)
+  return false;
+#else
+  return errno == EINTR;
+#endif
+}
+
+/// True when a peer gave up before its connection was accepted. The listener is
+/// as good as before.
+bool peer_gave_up() noexcept {
+#if defined(_WIN32)
+  return WSAGetLastError() == WSAECONNRESET;
+#else
+  return errno == EINTR || errno == ECONNABORTED;
+#endif
+}
+
 Result<RawSocket> connect_bounded(std::uint16_t port) {
   const RawSocket handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (handle == static_cast<RawSocket>(kInvalid)) {
@@ -83,7 +113,7 @@ Result<RawSocket> connect_bounded(std::uint16_t port) {
 
 #if defined(_WIN32)
   u_long non_blocking = 1;
-  if (::ioctlsocket(handle, FIONBIO, &non_blocking) != 0) {
+  if (::ioctlsocket(handle, static_cast<long>(FIONBIO), &non_blocking) != 0) {
     close_raw(handle);
     return Error{ErrorCode::TransportFailure, "ioctlsocket() failed", last_socket_error()};
   }
@@ -114,13 +144,24 @@ Result<RawSocket> connect_bounded(std::uint16_t port) {
       return Error{ErrorCode::TransportFailure, "connect() failed", last_socket_error()};
     }
 
+#if !defined(_WIN32)
+    if (handle >= FD_SETSIZE) {
+      close_raw(handle);
+      return Error{ErrorCode::CapacityExceeded, "too many open files to wait for a connection"};
+    }
+#endif
+    // Windows reports a refused connection as an exception, never as writable.
     fd_set write_set;
+    fd_set error_set;
     FD_ZERO(&write_set);
+    FD_ZERO(&error_set);
     FD_SET(handle, &write_set);
+    FD_SET(handle, &error_set);
     timeval timeout{};
     timeout.tv_sec = kConnectTimeoutMillis / 1000;
     timeout.tv_usec = (kConnectTimeoutMillis % 1000) * 1000;
-    const int selected = ::select(static_cast<int>(handle) + 1, nullptr, &write_set, nullptr, &timeout);
+    const int selected =
+        ::select(static_cast<int>(handle) + 1, nullptr, &write_set, &error_set, &timeout);
     if (selected <= 0) {
       close_raw(handle);
       return Error{ErrorCode::TransportFailure,
@@ -150,7 +191,7 @@ Result<RawSocket> connect_bounded(std::uint16_t port) {
   // Back to blocking for every later operation.
 #if defined(_WIN32)
   u_long blocking = 0;
-  ::ioctlsocket(handle, FIONBIO, &blocking);
+  ::ioctlsocket(handle, static_cast<long>(FIONBIO), &blocking);
 #else
   const int restore = ::fcntl(handle, F_GETFL, 0);
   ::fcntl(handle, F_SETFL, restore & ~O_NONBLOCK);
@@ -255,7 +296,10 @@ Result<Socket> Socket::accept() {
   if (!valid()) {
     return Error{ErrorCode::InvalidState, "accept() on an invalid socket"};
   }
-  const RawSocket handle = ::accept(to_raw(handle_), nullptr, nullptr);
+  RawSocket handle = ::accept(to_raw(handle_), nullptr, nullptr);
+  while (handle == static_cast<RawSocket>(kInvalid) && peer_gave_up()) {
+    handle = ::accept(to_raw(handle_), nullptr, nullptr);
+  }
   if (handle == static_cast<RawSocket>(kInvalid)) {
     return Error{ErrorCode::TransportFailure, "accept() failed", last_socket_error()};
   }
@@ -273,7 +317,11 @@ Status Socket::send_all(std::span<const std::byte> data) {
   while (sent < data.size()) {
     const std::size_t remaining = data.size() - sent;
     const int chunk = remaining > 2147483647ull ? 2147483647 : static_cast<int>(remaining);
-    const int rc = ::send(to_raw(handle_), reinterpret_cast<const char*>(data.data() + sent), chunk, 0);
+    const auto rc = ::send(to_raw(handle_), reinterpret_cast<const char*>(data.data() + sent),
+                           static_cast<ChunkSize>(chunk), kSendFlags);
+    if (rc < 0 && call_was_interrupted()) {
+      continue;
+    }
     if (rc <= 0) {
       return Error{ErrorCode::TransportFailure, "send() failed", last_socket_error()};
     }
@@ -290,7 +338,11 @@ Status Socket::recv_exact(std::span<std::byte> data) {
   while (received < data.size()) {
     const std::size_t remaining = data.size() - received;
     const int chunk = remaining > 2147483647ull ? 2147483647 : static_cast<int>(remaining);
-    const int rc = ::recv(to_raw(handle_), reinterpret_cast<char*>(data.data() + received), chunk, 0);
+    const auto rc = ::recv(to_raw(handle_), reinterpret_cast<char*>(data.data() + received),
+                           static_cast<ChunkSize>(chunk), 0);
+    if (rc < 0 && call_was_interrupted()) {
+      continue;
+    }
     if (rc == 0) {
       return Error{ErrorCode::ConnectionClosed, "peer closed the connection", last_socket_error()};
     }

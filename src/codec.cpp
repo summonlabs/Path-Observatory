@@ -37,6 +37,21 @@ void write_maybe_topology_generation(CanonicalWriter& writer,
 
 Result<bool> read_presence(CanonicalReader& reader) { return reader.boolean(); }
 
+/// Read an enumeration that ends with last. A byte behind it is no value of the
+/// type, however well its record is sealed.
+template <class Value>
+Result<Value> read_value(CanonicalReader& reader, Value last, const char* what) {
+  PATHOBS_TRY(raw, reader.u8());
+  if (raw > static_cast<std::uint8_t>(last)) {
+    return Error{ErrorCode::InvalidFormat, std::string(what) + " is out of range"};
+  }
+  return static_cast<Value>(raw);
+}
+
+Result<DivergenceClass> read_class(CanonicalReader& reader) {
+  return read_value(reader, DivergenceClass::LinkMismatch, "divergence class");
+}
+
 template <class Tag>
 Result<MaybeId<StrongId<Tag>>> read_maybe_strong(CanonicalReader& reader) {
   PATHOBS_TRY(present, read_presence(reader));
@@ -537,21 +552,23 @@ Result<ComparisonResult> decode_comparison(CanonicalReader& reader, const Limits
     return Error{ErrorCode::InvalidFormat, "match outcome is out of range"};
   }
   value.outcome = static_cast<MatchOutcome>(outcome);
-  PATHOBS_TRY(primary, reader.u8());
-  value.primary = static_cast<DivergenceClass>(primary);
+  PATHOBS_TRY(primary, read_class(reader));
+  value.primary = primary;
   PATHOBS_TRY(class_count, reader.count(64));
   for (std::uint32_t i = 0; i < class_count; ++i) {
-    PATHOBS_TRY(class_value, reader.u8());
-    value.classes.push_back(static_cast<DivergenceClass>(class_value));
+    PATHOBS_TRY(class_value, read_class(reader));
+    value.classes.push_back(class_value);
   }
-  PATHOBS_TRY(freshness, reader.u8());
-  value.freshness = static_cast<Freshness>(freshness);
-  PATHOBS_TRY(completeness, reader.u8());
-  value.completeness = static_cast<EvidenceCompleteness>(completeness);
-  PATHOBS_TRY(consistency, reader.u8());
-  value.consistency = static_cast<ObservationConsistency>(consistency);
-  PATHOBS_TRY(surface, reader.u8());
-  value.surface = static_cast<ProofSurface>(surface);
+  PATHOBS_TRY(freshness, read_value(reader, Freshness::Future, "freshness"));
+  value.freshness = freshness;
+  PATHOBS_TRY(completeness,
+              read_value(reader, EvidenceCompleteness::Complete, "evidence completeness"));
+  value.completeness = completeness;
+  PATHOBS_TRY(consistency, read_value(reader, ObservationConsistency::Unsupported,
+                                      "observation consistency"));
+  value.consistency = consistency;
+  PATHOBS_TRY(surface, read_value(reader, ProofSurface::Unsupported, "proof surface"));
+  value.surface = surface;
   PATHOBS_TRY(multipath, reader.boolean());
   value.multipath = multipath;
   PATHOBS_TRY(multipath_ambiguous, reader.boolean());
@@ -571,20 +588,22 @@ Result<ComparisonResult> decode_comparison(CanonicalReader& reader, const Limits
     judgement.id = judgement_id;
     PATHOBS_TRY(accepted, reader.boolean());
     judgement.accepted = accepted;
-    PATHOBS_TRY(rejection, reader.u8());
-    judgement.rejection = static_cast<DivergenceClass>(rejection);
-    PATHOBS_TRY(item_freshness, reader.u8());
-    judgement.freshness = static_cast<Freshness>(item_freshness);
-    PATHOBS_TRY(item_surface, reader.u8());
-    judgement.surface = static_cast<ProofSurface>(item_surface);
-    PATHOBS_TRY(item_authority, reader.u8());
-    judgement.authority = static_cast<AuthorityClass>(item_authority);
-    PATHOBS_TRY(item_completeness, reader.u8());
-    judgement.completeness = static_cast<EvidenceCompleteness>(item_completeness);
+    PATHOBS_TRY(rejection, read_class(reader));
+    judgement.rejection = rejection;
+    PATHOBS_TRY(item_freshness, read_value(reader, Freshness::Future, "freshness"));
+    judgement.freshness = item_freshness;
+    PATHOBS_TRY(item_surface, read_value(reader, ProofSurface::Unsupported, "proof surface"));
+    judgement.surface = item_surface;
+    PATHOBS_TRY(item_authority,
+                read_value(reader, AuthorityClass::Authoritative, "authority class"));
+    judgement.authority = item_authority;
+    PATHOBS_TRY(item_completeness,
+                read_value(reader, EvidenceCompleteness::Complete, "evidence completeness"));
+    judgement.completeness = item_completeness;
     PATHOBS_TRY(item_class_count, reader.count(64));
     for (std::uint32_t c = 0; c < item_class_count; ++c) {
-      PATHOBS_TRY(item_class, reader.u8());
-      judgement.classes.push_back(static_cast<DivergenceClass>(item_class));
+      PATHOBS_TRY(item_class, read_class(reader));
+      judgement.classes.push_back(item_class);
     }
     value.judgements.push_back(std::move(judgement));
   }
@@ -595,8 +614,8 @@ Result<ComparisonResult> decode_comparison(CanonicalReader& reader, const Limits
     HopDifference difference;
     PATHOBS_TRY(index, reader.u32());
     difference.index = index;
-    PATHOBS_TRY(detail, reader.u8());
-    difference.detail = static_cast<DivergenceClass>(detail);
+    PATHOBS_TRY(detail, read_class(reader));
+    difference.detail = detail;
     PATHOBS_TRY(has_expected, reader.boolean());
     PATHOBS_TRY(has_observed, reader.boolean());
     difference.has_expected = has_expected;
@@ -649,8 +668,8 @@ Result<Finding> decode_finding(CanonicalReader& reader, const Limits& limits) {
   }
   Finding value;
   PATHOBS_TRY(stored_id, reader.digest_id<FindingIdTag>());
-  PATHOBS_TRY(cls, reader.u8());
-  value.cls = static_cast<DivergenceClass>(cls);
+  PATHOBS_TRY(cls, read_class(reader));
+  value.cls = cls;
   PATHOBS_TRY(group, read_maybe_strong<PathGroupIdTag>(reader));
   value.group = group;
   PATHOBS_TRY(path, read_maybe_strong<PathIdTag>(reader));
@@ -697,6 +716,7 @@ Result<Finding> decode_finding(CanonicalReader& reader, const Limits& limits) {
   return value;
 }
 
+template <>
 Result<SourceDescriptor> decode_exact<SourceDescriptor>(std::span<const std::byte> payload,
                                                         const Limits& limits) {
   CanonicalReader reader(payload);
@@ -708,6 +728,7 @@ Result<SourceDescriptor> decode_exact<SourceDescriptor>(std::span<const std::byt
   return value;
 }
 
+template <>
 Result<TopologyGeneration> decode_exact<TopologyGeneration>(std::span<const std::byte> payload,
                                                             const Limits& limits) {
   CanonicalReader reader(payload);
@@ -719,6 +740,7 @@ Result<TopologyGeneration> decode_exact<TopologyGeneration>(std::span<const std:
   return value;
 }
 
+template <>
 Result<RouteGeneration> decode_exact<RouteGeneration>(std::span<const std::byte> payload,
                                                       const Limits& limits) {
   CanonicalReader reader(payload);
@@ -730,6 +752,7 @@ Result<RouteGeneration> decode_exact<RouteGeneration>(std::span<const std::byte>
   return value;
 }
 
+template <>
 Result<ObservedPathEvidence> decode_exact<ObservedPathEvidence>(std::span<const std::byte> payload,
                                                                 const Limits& limits) {
   CanonicalReader reader(payload);
@@ -741,6 +764,7 @@ Result<ObservedPathEvidence> decode_exact<ObservedPathEvidence>(std::span<const 
   return value;
 }
 
+template <>
 Result<ComparisonResult> decode_exact<ComparisonResult>(std::span<const std::byte> payload,
                                                         const Limits& limits) {
   CanonicalReader reader(payload);
@@ -752,6 +776,7 @@ Result<ComparisonResult> decode_exact<ComparisonResult>(std::span<const std::byt
   return value;
 }
 
+template <>
 Result<Finding> decode_exact<Finding>(std::span<const std::byte> payload, const Limits& limits) {
   CanonicalReader reader(payload);
   PATHOBS_TRY(value, decode_finding(reader, limits));

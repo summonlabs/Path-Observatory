@@ -6,6 +6,8 @@
 #include "pathobs/codec.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <set>
 #include <thread>
 
 namespace pathobs {
@@ -86,12 +88,20 @@ Status ObservatoryRuntime::start() {
   }
 
   if (config_.persist) {
+    // A store file has one owner, and after a stop that is still this runtime.
+    store_.reset();
     const Status opened = open_store();
     if (!opened.has_value()) {
       state_ = RuntimeState::Failed;
       return opened.error();
     }
     if (config_.load_evidence_on_start) {
+      // Everything below comes back from the store, once.
+      evidence_.clear();
+      unplaced_.clear();
+      ledger_.clear();
+      history_.clear();
+      findings_.clear();
       const Status restored = restore_from_store();
       if (!restored.has_value()) {
         state_ = RuntimeState::Failed;
@@ -180,6 +190,8 @@ Status ObservatoryRuntime::restore_from_store() {
                  std::string(to_string(record.type)) + " #" + std::to_string(record.sequence) +
                      ": " + error.message};
   };
+  std::set<EvidenceId> restored_evidence;
+  std::map<SourceId, SourceDescriptor> restored_sources;
   for (const auto& record : records) {
     switch (record.type) {
       case RecordType::Evidence: {
@@ -189,20 +201,8 @@ Status ObservatoryRuntime::restore_from_store() {
         if (!evidence.has_value()) {
           return decode_failure(record, evidence.error());
         }
-        const Result<SubjectKey> key = resolve_subject(evidence.value());
-        if (!key.has_value()) {
-          continue;
-        }
-        auto& bucket = evidence_[key.value()];
-        if (bucket.size() >= config_.limits.max_evidence_per_comparison) {
-          continue;
-        }
-        const bool duplicate = std::any_of(
-            bucket.begin(), bucket.end(), [&evidence](const ObservedPathEvidence& item) {
-              return item.id == evidence.value().id;
-            });
-        if (!duplicate) {
-          bucket.push_back(evidence.value());
+        if (restored_evidence.insert(evidence.value().id).second) {
+          restore_evidence(std::move(evidence).value());
         }
         break;
       }
@@ -239,10 +239,9 @@ Status ObservatoryRuntime::restore_from_store() {
         if (!descriptor.has_value()) {
           return decode_failure(record, descriptor.error());
         }
-        const Status registered = sources_.register_source(std::move(descriptor).value());
-        if (!registered.has_value()) {
-          return registered.error();
-        }
+        // The last registration is the one that was in force.
+        const SourceId id = descriptor.value().id;
+        restored_sources.insert_or_assign(id, std::move(descriptor).value());
         break;
       }
       case RecordType::TopologyGeneration:
@@ -252,51 +251,79 @@ Status ObservatoryRuntime::restore_from_store() {
         break;
     }
   }
+  for (auto& entry : restored_sources) {
+    if (sources_.contains(entry.first)) {
+      continue;
+    }
+    const Status registered = sources_.register_source(std::move(entry.second));
+    if (!registered.has_value()) {
+      return registered.error();
+    }
+  }
+  return ok();
+}
+
+void ObservatoryRuntime::restore_evidence(ObservedPathEvidence evidence) {
+  // The sequence ledger comes back with the evidence. Without it a replay would
+  // be accepted again and a gap would be forgotten.
+  static_cast<void>(ledger_.observe(evidence.source, evidence.incarnation, evidence.sequence));
+
+  const Result<SubjectKey> key = resolve_subject(evidence);
+  auto& bucket = key.has_value() ? evidence_[key.value()] : unplaced_;
+  // Without a plan the evidence of several groups can share one bucket. What
+  // does not fit waits for the plan.
+  (bucket.size() < config_.limits.max_evidence_per_comparison ? bucket : unplaced_)
+      .push_back(std::move(evidence));
+}
+
+/// What is accepted has to be stored. A runtime that was told to persist and
+/// has no store open yet cannot promise that.
+Status ObservatoryRuntime::require_store() const {
+  if (config_.persist && !store_.has_value()) {
+    return Error{ErrorCode::InvalidState, "the store is not open: the runtime is not running"};
+  }
+  return ok();
+}
+
+Status ObservatoryRuntime::persist(RecordType type, const std::string& payload) {
+  if (!store_.has_value()) {
+    return ok();
+  }
+  const Status appended = store_->append(
+      type,
+      std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+  if (!appended.has_value()) {
+    return appended.error();
+  }
+  metrics_.add_store_append();
   return ok();
 }
 
 Status ObservatoryRuntime::persist_evidence(const ObservedPathEvidence& evidence) {
-  if (!store_.has_value()) {
-    return ok();
-  }
-  const std::string payload = codec::encode(evidence);
-  const Status appended = store_->append(
-      RecordType::Evidence,
-      std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
-  if (!appended.has_value()) {
-    return appended.error();
-  }
-  metrics_.add_store_append();
-  return ok();
+  return persist(RecordType::Evidence, codec::encode(evidence));
 }
 
 Status ObservatoryRuntime::persist_comparison(const ComparisonResult& result) {
-  if (!store_.has_value()) {
-    return ok();
-  }
-  const std::string payload = codec::encode(result);
-  const Status appended = store_->append(
-      RecordType::Comparison,
-      std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
-  if (!appended.has_value()) {
-    return appended.error();
-  }
-  metrics_.add_store_append();
-  return ok();
+  return persist(RecordType::Comparison, codec::encode(result));
 }
 
 Status ObservatoryRuntime::register_source(SourceDescriptor descriptor) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (store_.has_value()) {
-    const std::string payload = codec::encode(descriptor);
-    const Status appended = store_->append(
-        RecordType::Source, std::span<const std::byte>(
-                                reinterpret_cast<const std::byte*>(payload.data()),
-                                payload.size()));
-    if (!appended.has_value()) {
-      return appended.error();
+  const Status storable = require_store();
+  if (!storable.has_value()) {
+    return storable;
+  }
+  // Only a registration that will be accepted, and says something new, goes
+  // into the store: whatever is in there has to register again at a restart.
+  const Status valid = descriptor.validate();
+  if (!valid.has_value()) {
+    return valid.error();
+  }
+  if (!sources_.contains(descriptor.id)) {
+    const Status persisted = persist(RecordType::Source, codec::encode(descriptor));
+    if (!persisted.has_value()) {
+      return persisted;
     }
-    metrics_.add_store_append();
   }
   return sources_.register_source(std::move(descriptor));
 }
@@ -317,9 +344,19 @@ Status ObservatoryRuntime::publish_topology(TopologyGeneration generation) {
   if (!finalized.has_value()) {
     return finalized.error();
   }
-  if (!sources_.contains(generation.source)) {
+  const Status storable = require_store();
+  if (!storable.has_value()) {
+    return storable;
+  }
+  const Result<SourceDescriptor> publisher = sources_.find(generation.source);
+  if (!publisher.has_value()) {
     return Error{ErrorCode::UnknownIdentity,
                  "topology generation names a source that is not registered",
+                 generation.source.str()};
+  }
+  if (!publisher.value().capabilities.topology) {
+    return Error{ErrorCode::InvalidArgument,
+                 "topology generation names a source that is not registered to publish topology",
                  generation.source.str()};
   }
   if (epoch_.valid() && generation.epoch < epoch_) {
@@ -336,28 +373,29 @@ Status ObservatoryRuntime::publish_topology(TopologyGeneration generation) {
                  generation.revision.str()};
   }
   if (topology_.has_value() && topology_->id == generation.id &&
+      topology_->epoch == generation.epoch && topology_->incarnation == generation.incarnation &&
       topology_->revision == generation.revision) {
+    if (topology_->digest != generation.digest) {
+      return Error{ErrorCode::DuplicateIdentity,
+                   "a different topology generation was published with this identity and revision",
+                   generation.id.str()};
+    }
     // Idempotent republication of the same generation.
     return ok();
   }
 
-  PATHOBS_TRY(index, TopologyIndex::build(generation, config_.limits));
+  // Stored first: a publication that is reported as failed changes nothing.
+  const Status persisted = persist(RecordType::TopologyGeneration, codec::encode(generation));
+  if (!persisted.has_value()) {
+    return persisted;
+  }
   epoch_ = generation.epoch;
   incarnation_ = generation.incarnation;
   topology_revision_ = generation.revision;
-  topology_index_ = std::move(index);
   topology_ = std::move(generation);
-  if (store_.has_value()) {
-    const std::string payload = codec::encode(*topology_);
-    const Status appended = store_->append(
-        RecordType::TopologyGeneration,
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()),
-                                   payload.size()));
-    if (!appended.has_value()) {
-      return appended.error();
-    }
-    metrics_.add_store_append();
-  }
+  // The index points into the generation it was built from.
+  PATHOBS_TRY(index, TopologyIndex::build(*topology_, config_.limits));
+  topology_index_ = std::move(index);
   return ok();
 }
 
@@ -367,9 +405,19 @@ Status ObservatoryRuntime::publish_routes(RouteGeneration generation) {
   if (!finalized.has_value()) {
     return finalized.error();
   }
-  if (!sources_.contains(generation.source)) {
+  const Status storable = require_store();
+  if (!storable.has_value()) {
+    return storable;
+  }
+  const Result<SourceDescriptor> publisher = sources_.find(generation.source);
+  if (!publisher.has_value()) {
     return Error{ErrorCode::UnknownIdentity,
                  "route generation names a source that is not registered", generation.source.str()};
+  }
+  if (!publisher.value().capabilities.expected_state) {
+    return Error{ErrorCode::InvalidArgument,
+                 "route generation names a source that is not registered to publish expected state",
+                 generation.source.str()};
   }
   if (!topology_.has_value()) {
     return Error{ErrorCode::InvalidState,
@@ -392,25 +440,25 @@ Status ObservatoryRuntime::publish_routes(RouteGeneration generation) {
                  generation.revision.str()};
   }
   if (routes_.has_value() && routes_->id == generation.id &&
+      routes_->epoch == generation.epoch && routes_->incarnation == generation.incarnation &&
       routes_->revision == generation.revision) {
+    if (routes_->digest != generation.digest) {
+      return Error{ErrorCode::DuplicateIdentity,
+                   "a different route generation was published with this identity and revision",
+                   generation.id.str()};
+    }
     return ok();
   }
 
+  const Status persisted = persist(RecordType::RouteGeneration, codec::encode(generation));
+  if (!persisted.has_value()) {
+    return persisted;
+  }
   epoch_ = generation.epoch;
   incarnation_ = generation.incarnation;
   route_revision_ = generation.revision;
   routes_ = std::move(generation);
-  if (store_.has_value()) {
-    const std::string payload = codec::encode(*routes_);
-    const Status appended = store_->append(
-        RecordType::RouteGeneration,
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()),
-                                   payload.size()));
-    if (!appended.has_value()) {
-      return appended.error();
-    }
-    metrics_.add_store_append();
-  }
+  place_evidence();
   return ok();
 }
 
@@ -493,9 +541,45 @@ Result<SubjectKey> ObservatoryRuntime::resolve_subject(const ObservedPathEvidenc
   return key;
 }
 
+/// Put every record under the subject the current plan gives it. Evidence can
+/// arrive, or be restored, before the plan that says which group it belongs to.
+void ObservatoryRuntime::place_evidence() {
+  std::vector<ObservedPathEvidence> moving = std::move(unplaced_);
+  unplaced_.clear();
+  for (auto entry = evidence_.begin(); entry != evidence_.end();) {
+    if (entry->first.generation != routes_->id) {
+      ++entry;
+      continue;
+    }
+    std::vector<ObservedPathEvidence> staying;
+    for (auto& item : entry->second) {
+      const Result<SubjectKey> key = resolve_subject(item);
+      const bool stays = !key.has_value() || key.value() == entry->first;
+      (stays ? staying : moving).push_back(std::move(item));
+    }
+    entry->second = std::move(staying);
+    entry = entry->second.empty() ? evidence_.erase(entry) : std::next(entry);
+  }
+  for (auto& item : moving) {
+    const Result<SubjectKey> key = resolve_subject(item);
+    if (!key.has_value()) {
+      unplaced_.push_back(std::move(item));
+      continue;
+    }
+    auto& bucket = evidence_[key.value()];
+    // Beyond the bound of one comparison a record waits, it is not dropped.
+    (bucket.size() < config_.limits.max_evidence_per_comparison ? bucket : unplaced_)
+        .push_back(std::move(item));
+  }
+}
+
 Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence evidence) {
   std::lock_guard<std::mutex> lock(mutex_);
   IngestResult result;
+  const Status storable = require_store();
+  if (!storable.has_value()) {
+    return storable.error();
+  }
 
   const Status shape = evidence.validate(config_.limits);
   if (!shape.has_value()) {
@@ -522,6 +606,13 @@ Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence ev
     result.detail = "evidence claims more authority than its source is registered with";
     return result;
   }
+  if (!descriptor.value().capabilities.observed_evidence) {
+    metrics_.add_evidence_offered(1);
+    metrics_.add_evidence_rejected(1);
+    result.reason = DivergenceClass::AuthorityInsufficient;
+    result.detail = "evidence was produced by a source that is not registered to observe";
+    return result;
+  }
   if (descriptor.value().surface != evidence.surface) {
     metrics_.add_evidence_offered(1);
     metrics_.add_evidence_rejected(1);
@@ -530,8 +621,10 @@ Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence ev
     return result;
   }
 
+  // Only looked up here. The sequence is used up when the record has been taken:
+  // a record that is refused below can be delivered again.
   const SourceSequenceLedger::Outcome sequence =
-      ledger_.observe(evidence.source, evidence.incarnation, evidence.sequence);
+      ledger_.check(evidence.source, evidence.incarnation, evidence.sequence);
   if (sequence.verdict == SourceSequenceLedger::Verdict::Replay) {
     metrics_.add_evidence_offered(1);
     metrics_.add_evidence_rejected(1);
@@ -541,16 +634,6 @@ Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence ev
     result.detail = "source sequence has already been accepted for this incarnation";
     return result;
   }
-  if (sequence.verdict == SourceSequenceLedger::Verdict::Gap) {
-    metrics_.add_evidence_gap_events(1);
-    source_has_gap_[evidence.source] = true;
-    result.sequence_gap = true;
-  } else if (sequence.verdict == SourceSequenceLedger::Verdict::NewIncarnation) {
-    // A new incarnation clears the gap flag: the missing range belonged to the
-    // incarnation that ended.
-    source_has_gap_[evidence.source] = false;
-  }
-
   evidence.seal();
   result.id = evidence.id;
 
@@ -563,7 +646,10 @@ Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence ev
     return result;
   }
 
-  auto& bucket = evidence_[key.value()];
+  static const std::vector<ObservedPathEvidence> kNothingHeld;
+  const auto held = evidence_.find(key.value());
+  const std::vector<ObservedPathEvidence>& bucket =
+      held == evidence_.end() ? kNothingHeld : held->second;
   if (bucket.size() >= config_.limits.max_evidence_per_comparison) {
     metrics_.add_evidence_offered(1);
     metrics_.add_evidence_rejected(1);
@@ -583,13 +669,23 @@ Result<IngestResult> ObservatoryRuntime::ingest_evidence(ObservedPathEvidence ev
 
   const Status persisted = persist_evidence(evidence);
   if (!persisted.has_value()) {
+    metrics_.add_evidence_offered(1);
+    metrics_.add_evidence_rejected(1);
     result.reason = DivergenceClass::EvidenceUnknown;
     result.detail = persisted.error().message;
     return result;
   }
-  result.persisted = persisted.has_value();
+  result.persisted = store_.has_value();
 
-  bucket.push_back(std::move(evidence));
+  // A new incarnation clears a gap: the missing range belonged to the
+  // incarnation that ended. The ledger keeps both.
+  static_cast<void>(ledger_.observe(evidence.source, evidence.incarnation, evidence.sequence));
+  if (sequence.verdict == SourceSequenceLedger::Verdict::Gap) {
+    metrics_.add_evidence_gap_events(1);
+    result.sequence_gap = true;
+  }
+
+  evidence_[key.value()].push_back(std::move(evidence));
   metrics_.add_evidence_offered(1);
   metrics_.add_evidence_accepted(1);
   result.accepted = true;
@@ -620,6 +716,10 @@ std::size_t ObservatoryRuntime::pending_batches() const {
 }
 
 Status ObservatoryRuntime::submit_batch(std::vector<ObservedPathEvidence> batch) {
+  if (batch.size() > config_.limits.max_evidence_per_ingest_batch) {
+    // Nobody hears about it any more once a worker has the batch.
+    return Error{ErrorCode::CapacityExceeded, "batch exceeds the configured ingest bound"};
+  }
   WorkerPool* pool = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -663,8 +763,7 @@ Status ObservatoryRuntime::drain() {
     return ok();
   }
   for (;;) {
-    const std::size_t outstanding = pool->pending() + pool->active();
-    if (outstanding == 0) {
+    if (pool->unfinished() == 0) {
       break;
     }
     std::this_thread::yield();
@@ -687,16 +786,21 @@ ComparisonContext ObservatoryRuntime::make_context() const {
   return context;
 }
 
-Result<ComparisonResult> ObservatoryRuntime::compare_bucket(const SubjectKey& key, bool record) {
+Result<ComparisonResult> ObservatoryRuntime::compare_bucket(const SubjectKey& key,
+                                                            MaybeId<PathId> path, bool record) {
+  const Status storable = require_store();
+  if (!storable.has_value()) {
+    return storable.error();
+  }
   ComparisonRequest request;
   request.generation = key.generation;
   request.group = key.group;
+  request.path = path;
   const auto it = evidence_.find(key);
   if (it != evidence_.end()) {
     request.evidence = it->second;
     for (const auto& item : it->second) {
-      const auto gap = source_has_gap_.find(item.source);
-      if (gap != source_has_gap_.end() && gap->second) {
+      if (ledger_.has_gap(item.source)) {
         request.source_sequence_gap = true;
       }
     }
@@ -714,52 +818,66 @@ Result<ComparisonResult> ObservatoryRuntime::compare_bucket(const SubjectKey& ke
     return result;
   }
 
+  // Stored first, so that a comparison that is reported as failed has left no
+  // trace in the history or in the findings.
+  const Status persisted = persist_comparison(result);
+  if (!persisted.has_value()) {
+    return persisted.error();
+  }
   const Status appended = history_.append(result);
   if (!appended.has_value()) {
     return appended.error();
   }
+  const std::uint64_t evicted_before = findings_.evicted();
   const Result<FindingId> finding = findings_.record(result, now());
   if (!finding.has_value()) {
     return finding.error();
   }
+  metrics_.add_finding_evicted(findings_.evicted() - evicted_before);
   if (finding.value().valid()) {
     metrics_.add_finding_recorded();
-  } else {
-    const Result<std::size_t> resolved = findings_.resolve_from_match(result, now());
-    if (!resolved.has_value()) {
-      return resolved.error();
-    }
-    metrics_.add_finding_resolved(resolved.value());
   }
+  // A match settles the older findings of its subject even when it has something
+  // to report itself, such as a record it had to exclude.
+  const Result<std::size_t> resolved = findings_.resolve_from_match(result, now());
+  if (!resolved.has_value()) {
+    return resolved.error();
+  }
+  metrics_.add_finding_resolved(resolved.value());
   if (store_.has_value()) {
-    const Status persisted = persist_comparison(result);
-    if (!persisted.has_value()) {
-      return persisted.error();
-    }
-    const std::vector<Finding> all = findings_.all();
-    for (const auto& item : all) {
+    for (const auto& item : findings_.all()) {
       if (item.last_comparison == result.id) {
-        const std::string payload = codec::encode(item);
-        const Status appended_finding = store_->append(
-            RecordType::Finding,
-            std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()),
-                                       payload.size()));
-        if (!appended_finding.has_value()) {
-          return appended_finding.error();
+        const Status stored = persist(RecordType::Finding, codec::encode(item));
+        if (!stored.has_value()) {
+          return stored.error();
         }
-        metrics_.add_store_append();
       }
     }
   }
   return result;
 }
 
+/// The evidence about a group: that of the current plan when there is any, else
+/// that of the latest generation.
+const SubjectKey* ObservatoryRuntime::find_subject(PathGroupId group) const {
+  const SubjectKey* found = nullptr;
+  for (const auto& entry : evidence_) {
+    if (!entry.first.group.present() || entry.first.group.value() != group) {
+      continue;
+    }
+    found = &entry.first;
+    if (routes_.has_value() && entry.first.generation == routes_->id) {
+      break;
+    }
+  }
+  return found;
+}
+
 Result<ComparisonResult> ObservatoryRuntime::compare_group(PathGroupId group) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto& entry : evidence_) {
-    if (entry.first.group.present() && entry.first.group.value() == group) {
-      return compare_bucket(entry.first, true);
-    }
+  const SubjectKey* subject = find_subject(group);
+  if (subject != nullptr) {
+    return compare_bucket(*subject, {}, true);
   }
   return Error{ErrorCode::UnknownIdentity, "no evidence is held for this path group", group.str()};
 }
@@ -773,10 +891,9 @@ Result<ComparisonResult> ObservatoryRuntime::compare_path(PathId path) {
   if (expected == nullptr) {
     return Error{ErrorCode::UnknownIdentity, "no expected path with this identity", path.str()};
   }
-  for (const auto& entry : evidence_) {
-    if (entry.first.group.present() && entry.first.group.value() == expected->group) {
-      return compare_bucket(entry.first, true);
-    }
+  const SubjectKey* subject = find_subject(expected->group);
+  if (subject != nullptr) {
+    return compare_bucket(*subject, MaybeId<PathId>(path), true);
   }
   return Error{ErrorCode::UnknownIdentity, "no evidence is held for this path", path.str()};
 }
@@ -786,7 +903,7 @@ Result<std::vector<ComparisonResult>> ObservatoryRuntime::compare_all() {
   std::vector<ComparisonResult> results;
   results.reserve(evidence_.size());
   for (const auto& entry : evidence_) {
-    PATHOBS_TRY(result, compare_bucket(entry.first, true));
+    PATHOBS_TRY(result, compare_bucket(entry.first, {}, true));
     results.push_back(std::move(result));
   }
   return results;
@@ -814,7 +931,13 @@ Result<Finding> ObservatoryRuntime::finding(FindingId id) const {
 
 Status ObservatoryRuntime::acknowledge_finding(FindingId id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return findings_.acknowledge(id, now());
+  const Status acknowledged = findings_.acknowledge(id, now());
+  if (!acknowledged.has_value()) {
+    return acknowledged;
+  }
+  // A finding that was acknowledged before a restart is still acknowledged.
+  PATHOBS_TRY(finding, findings_.find(id));
+  return persist(RecordType::Finding, codec::encode(finding));
 }
 
 Result<std::size_t> ObservatoryRuntime::prune_history() {
@@ -829,15 +952,10 @@ Status ObservatoryRuntime::flush() {
   }
   const std::vector<Finding> all = findings_.all();
   for (const auto& item : all) {
-    const std::string payload = codec::encode(item);
-    const Status appended = store_->append(
-        RecordType::Finding,
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()),
-                                   payload.size()));
-    if (!appended.has_value()) {
-      return appended.error();
+    const Status stored = persist(RecordType::Finding, codec::encode(item));
+    if (!stored.has_value()) {
+      return stored;
     }
-    metrics_.add_store_append();
   }
   return ok();
 }
@@ -858,6 +976,7 @@ RuntimeStats ObservatoryRuntime::stats() const {
   stats.state = state_;
   stats.metrics = metrics_.snapshot();
   stats.evidence_buckets = evidence_.size();
+  stats.evidence_records = unplaced_.size();
   for (const auto& entry : evidence_) {
     stats.evidence_records += entry.second.size();
   }

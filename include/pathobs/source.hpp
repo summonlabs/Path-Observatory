@@ -20,6 +20,7 @@
 
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -121,7 +122,9 @@ class PATHOBS_API SourceRegistry {
 ///   * a sequence one greater than the highest accepted sequence is in order;
 ///   * a larger jump is accepted but leaves a gap, which downgrades the
 ///     completeness of everything derived from that source until the missing
-///     range is supplied.
+///     range is supplied;
+///   * an incarnation that has been superseded does not come back: whatever it
+///     still sends is a replay.
 class PATHOBS_API SourceSequenceLedger {
  public:
   enum class Verdict : std::uint8_t {
@@ -139,6 +142,12 @@ class PATHOBS_API SourceSequenceLedger {
 
   Outcome observe(SourceId source, SourceIncarnationId incarnation, SourceSequence sequence);
 
+  /// The verdict observe() would give, without recording anything.
+  Outcome check(SourceId source, SourceIncarnationId incarnation, SourceSequence sequence) const;
+
+  /// Forget every source.
+  void clear();
+
   /// True when the ledger currently holds an unrepaired gap for the source.
   bool has_gap(SourceId source) const;
   std::uint64_t missing_total(SourceId source) const;
@@ -153,7 +162,11 @@ class PATHOBS_API SourceSequenceLedger {
     std::uint64_t missing{0};
     std::uint64_t accepted{0};
     std::uint64_t replays{0};
+    std::set<SourceIncarnationId> superseded{};
   };
+
+  static Outcome judge(const Entry& entry, SourceIncarnationId incarnation,
+                       SourceSequence sequence);
 
   mutable std::mutex mutex_;
   std::map<SourceId, Entry> entries_;

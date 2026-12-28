@@ -80,6 +80,9 @@ class PATHOBS_API WorkerPool {
 
   std::size_t pending() const;
   std::size_t active() const;
+
+  /// Tasks that are queued or running, counted at one instant.
+  std::size_t unfinished() const;
   std::size_t threads() const noexcept { return thread_count_; }
   std::uint64_t completed() const noexcept { return completed_.load(std::memory_order_relaxed); }
   std::uint64_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
@@ -97,6 +100,9 @@ class PATHOBS_API WorkerPool {
   std::size_t thread_count_;
   std::size_t max_queue_;
   mutable std::mutex mutex_;
+  /// Held for a whole shutdown, so that a second caller returns only when the
+  /// workers are gone too. Taken before mutex_ and never by a worker.
+  std::mutex shutdown_mutex_;
   std::condition_variable work_available_;
   std::condition_variable idle_;
   std::deque<Entry> queue_;

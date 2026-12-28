@@ -29,6 +29,19 @@ add_dependencies(pathobs_tests pathobs_node pathobs)
 # up as a hang rather than as a flaky pass.
 add_test(NAME pathobs.suite COMMAND pathobs_tests)
 
+# One case for each promise that was once broken, an executable for each subject.
+foreach(subject IN ITEMS engine source store runtime worker transport documents cli)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${subject}.cpp")
+    set(suite "test_contract_${subject}")
+    add_executable(${suite} test_main.cpp contract/test_contract_${subject}.cpp)
+    target_link_libraries(${suite} PRIVATE PathObservatory::core pathobs_project_options)
+    target_include_directories(${suite} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+                                                "${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(${suite} pathobs_node pathobs)
+    add_test(NAME ${suite} COMMAND ${suite})
+  endif()
+endforeach()
+
 # ---------------------------------------------------------------------------
 # Install and downstream find_package proof.
 #

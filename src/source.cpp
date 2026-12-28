@@ -180,53 +180,70 @@ std::size_t SourceRegistry::size() const {
   return sources_.size();
 }
 
+SourceSequenceLedger::Outcome SourceSequenceLedger::judge(const Entry& entry,
+                                                          SourceIncarnationId incarnation,
+                                                          SourceSequence sequence) {
+  Outcome outcome;
+  outcome.highest = sequence;
+  if (!entry.incarnation.valid()) {
+    return outcome;
+  }
+  if (entry.incarnation != incarnation) {
+    // A new incarnation restarts the sequence space. A superseded one is over:
+    // its records are fenced here, because nothing behind the ledger knows
+    // which incarnation of a source came last.
+    outcome.verdict = entry.superseded.find(incarnation) == entry.superseded.end()
+                          ? Verdict::NewIncarnation
+                          : Verdict::Replay;
+    if (outcome.verdict == Verdict::Replay) {
+      outcome.highest = entry.highest;
+    }
+    return outcome;
+  }
+  if (sequence <= entry.highest) {
+    outcome.verdict = Verdict::Replay;
+    outcome.highest = entry.highest;
+    return outcome;
+  }
+  outcome.missing = sequence.value() - entry.highest.value() - 1;
+  if (outcome.missing > 0) {
+    outcome.verdict = Verdict::Gap;
+  }
+  return outcome;
+}
+
+SourceSequenceLedger::Outcome SourceSequenceLedger::check(SourceId source,
+                                                          SourceIncarnationId incarnation,
+                                                          SourceSequence sequence) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = entries_.find(source);
+  return judge(it == entries_.end() ? Entry{} : it->second, incarnation, sequence);
+}
+
 SourceSequenceLedger::Outcome SourceSequenceLedger::observe(SourceId source,
                                                            SourceIncarnationId incarnation,
                                                            SourceSequence sequence) {
   std::lock_guard<std::mutex> lock(mutex_);
   Entry& entry = entries_[source];
-  Outcome outcome;
-
-  if (!entry.incarnation.valid() || entry.incarnation != incarnation) {
-    if (entry.incarnation.valid()) {
-      // A new incarnation restarts the sequence space. The old high water mark
-      // is discarded, which is precisely why the incarnation is part of the
-      // fencing tuple: a replay from the superseded incarnation is still
-      // rejected by the incarnation check in the comparison engine.
-      outcome.verdict = Verdict::NewIncarnation;
-      entry.incarnation = incarnation;
-      entry.highest = sequence;
-      entry.missing = 0;
-      ++entry.accepted;
-      outcome.highest = sequence;
-      return outcome;
-    }
-    entry.incarnation = incarnation;
-    entry.highest = sequence;
-    ++entry.accepted;
-    outcome.highest = sequence;
-    return outcome;
-  }
-
-  if (sequence <= entry.highest) {
+  const Outcome outcome = judge(entry, incarnation, sequence);
+  if (outcome.verdict == Verdict::Replay) {
     ++entry.replays;
-    outcome.verdict = Verdict::Replay;
-    outcome.highest = entry.highest;
     return outcome;
   }
-
-  const std::uint64_t previous = entry.highest.value();
-  const std::uint64_t current = sequence.value();
-  const std::uint64_t gap = current - previous - 1;
-  if (gap > 0) {
-    entry.missing += gap;
-    outcome.verdict = Verdict::Gap;
-    outcome.missing = gap;
+  if (outcome.verdict == Verdict::NewIncarnation) {
+    entry.superseded.insert(entry.incarnation);
+    entry.missing = 0;
   }
+  entry.incarnation = incarnation;
   entry.highest = sequence;
+  entry.missing += outcome.missing;
   ++entry.accepted;
-  outcome.highest = sequence;
   return outcome;
+}
+
+void SourceSequenceLedger::clear() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  entries_.clear();
 }
 
 bool SourceSequenceLedger::has_gap(SourceId source) const {

@@ -137,7 +137,13 @@ Result<Frame> FramedChannel::receive() {
     return Error{ErrorCode::UnsupportedVersion, "wire protocol version is not supported",
                  std::to_string(version)};
   }
-  PATHOBS_TRY(type, parse_frame_type(get_u16(header.data() + 6)));
+  const Result<FrameType> known_type = parse_frame_type(get_u16(header.data() + 6));
+  if (!known_type.has_value()) {
+    // Its payload is still in the stream and would be read as the next header.
+    socket_.shutdown_both();
+    return known_type.error();
+  }
+  const FrameType type = known_type.value();
   const std::uint32_t flags = get_u32(header.data() + 8);
   const std::uint32_t payload_bytes = get_u32(header.data() + 12);
   const std::uint32_t payload_crc = get_u32(header.data() + 16);

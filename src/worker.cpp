@@ -78,6 +78,17 @@ std::size_t WorkerPool::cancel_pending() {
 }
 
 void WorkerPool::shutdown(bool cancel_running) {
+  if (cancel_running) {
+    // A shutdown that is already waiting for the running tasks still has to see
+    // them cancelled.
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& entry : outstanding_) {
+      if (auto source = entry.lock()) {
+        source->cancel();
+      }
+    }
+  }
+  std::lock_guard<std::mutex> only_one(shutdown_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_.load(std::memory_order_acquire) && threads_.empty()) {
@@ -152,6 +163,11 @@ std::size_t WorkerPool::pending() const {
 std::size_t WorkerPool::active() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return active_;
+}
+
+std::size_t WorkerPool::unfinished() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return queue_.size() + active_;
 }
 
 } // namespace pathobs

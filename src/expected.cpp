@@ -217,10 +217,13 @@ TraceComparison compare_trace(const ExpectedPath& expected,
     return result;
   }
 
-  const std::size_t comparable = std::min(expected.hops.size(), observed.size());
-  for (std::size_t i = 0; i < comparable; ++i) {
-    std::uint32_t difference = 0;
-    if (!hops_agree(expected.hops[i], observed[i], &difference)) {
+  // The index of a hop is its position on the path. A trace with a gap has
+  // fewer entries than positions, and a hop behind the end of the path is one
+  // the plan does not have.
+  for (const auto& hop : observed) {
+    std::uint32_t difference = hop.index;
+    if (hop.index >= expected.hops.size() ||
+        !hops_agree(expected.hops[hop.index], hop, &difference)) {
       result.match = TraceMatch::Mismatch;
       result.first_difference = difference;
       result.has_difference = true;

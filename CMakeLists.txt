@@ -137,6 +137,9 @@ target_compile_features(pathobs_core PUBLIC cxx_std_20)
 target_link_libraries(pathobs_core PRIVATE
   $<BUILD_INTERFACE:pathobs_project_options>
   Threads::Threads)
+if(WIN32)
+  target_link_libraries(pathobs_core PUBLIC ws2_32)
+endif()
 target_compile_definitions(pathobs_core PRIVATE
   PATHOBS_BUILD_CONFIGURATION="${CMAKE_BUILD_TYPE}")
 

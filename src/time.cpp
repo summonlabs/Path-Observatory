@@ -160,6 +160,12 @@ Result<TimePoint> TimePoint::parse_rfc3339(std::string_view text) {
   const std::int64_t days = days_from_civil(year, month, day);
   const std::int64_t seconds =
       days * 86400 + static_cast<std::int64_t>(hour) * 3600 + minute * 60 + second;
+  // 64 bits of nanoseconds reach from 1677 to 2262. A year outside that range
+  // would come back as some other year.
+  constexpr std::int64_t kMaxSeconds = INT64_MAX / 1000000000 - 1;
+  if (seconds > kMaxSeconds || seconds < -kMaxSeconds) {
+    return Error{ErrorCode::OutOfRange, "timestamp is outside the representable range"};
+  }
   const std::int64_t nanos = seconds * 1000000000 + fraction_nanos;
   return TimePoint::from_unix_nanos(nanos);
 }
